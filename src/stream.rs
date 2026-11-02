@@ -66,6 +66,18 @@ pub(crate) const ADD_TIMEOUT: Duration = Duration::from_secs(120);
 /// No "Assistir", cada versão tem isso antes de dar lugar à próxima (todas
 /// dentro de ADD_TIMEOUT); a última da fila tem o tempo que sobrar.
 const TRY_TIMEOUT: Duration = Duration::from_secs(40);
+/// tempo máximo para achar e baixar, em paralelo ao vídeo, uma dublagem
+/// avulsa pra juntar na hora ("assistir agora" de um candidato sem
+/// português); sem resposta nesse tempo, o vídeo segue sem dublagem (e, sem
+/// legenda em português, espera o Bazarr — ver SUBTITLE_WAIT_TIMEOUT)
+const DUB_CHASE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// espaço entre cada checagem, no disco, da legenda em português que o
+/// Bazarr está buscando (sem rede nova: só olha o que já apareceu)
+const SUBTITLE_POLL_PAUSE: Duration = Duration::from_secs(60);
+/// tempo máximo esperando a legenda em português aparecer depois da busca
+/// no Bazarr; passado isso, falha — nunca libera o vídeo em inglês sem
+/// legenda em português no disco
+const SUBTITLE_WAIT_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -112,6 +124,11 @@ pub struct JobInfo {
     /// ser monitorados enquanto o Anubis cuida — voltam depois da importação
     #[serde(default)]
     remonitor: Vec<i64>,
+    /// candidato de vídeo escolhido não tem áudio em português: o "assistir
+    /// agora" busca uma dublagem avulsa em paralelo (ver `chase_dub`) e,
+    /// sem ela, exige legenda em português antes de liberar o vídeo
+    #[serde(default)]
+    foreign_audio: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -164,6 +181,9 @@ pub struct Job {
     /// o vídeo no Jellyfin (guardado quando achado: antes de o arquivo
     /// entrar na biblioteca, o Jellyfin ainda não o conhece)
     jellyfin: StdMutex<Option<String>>,
+    /// busca (em paralelo ao vídeo) de uma dublagem avulsa pra juntar na
+    /// hora; `None` = candidato já em português, nada a buscar
+    dub_chase: StdMutex<Option<tokio::task::JoinHandle<DubChase>>>,
 }
 
 impl Job {
@@ -178,6 +198,7 @@ impl Job {
             subs_ready: StdMutex::new(HashSet::new()),
             dub: StdMutex::new(None),
             jellyfin: StdMutex::new(None),
+            dub_chase: StdMutex::new(None),
         })
     }
     pub fn phase(&self) -> (Phase, Option<String>) {
@@ -210,9 +231,31 @@ impl Job {
     pub(crate) fn host_file(&self) -> &Path {
         &self.info.host_file
     }
+    fn set_dub_chase(&self, h: tokio::task::JoinHandle<DubChase>) {
+        *self.dub_chase.lock().unwrap() = Some(h);
+    }
+    fn take_dub_chase(&self) -> Option<tokio::task::JoinHandle<DubChase>> {
+        self.dub_chase.lock().unwrap().take()
+    }
     fn snapshot(&self) -> JobInfo {
         JobInfo { phase: self.phase().0, ..self.info.clone() }
     }
+}
+
+/// Resultado da busca paralela de uma dublagem avulsa pra juntar na hora
+/// (`Orchestrator::chase_dub`).
+pub(crate) enum DubChase {
+    Found(ChasedDub),
+    /// nenhuma fonte encontrada, ou nenhuma baixou a tempo
+    None,
+}
+
+/// A dublagem avulsa achada e baixada (ou reaproveitada do cache de `dubcache.rs`).
+pub(crate) struct ChasedDub {
+    file: PathBuf,
+    title: String,
+    /// baixada agora (não veio do cache): torrent e pasta a apagar depois de usar
+    download: Option<(Arc<ManagedTorrent>, PathBuf)>,
 }
 
 /// Quantas legendas convertidas ficam em memória (cada uma é um VTT inteiro).
@@ -1242,6 +1285,7 @@ impl Orchestrator {
                     replaces: None,
                     subs: vec![],
                     remonitor: vec![],
+                    foreign_audio: false,
                 },
                 None,
             );
@@ -1314,7 +1358,7 @@ impl Orchestrator {
             // a última que sobrou tem o tempo todo: português mesmo que demore (um
             // torrent pouco semeado pode levar mais de 40 s para achar alguém)
             let this_try = if queue.is_empty() { left } else { per_try.min(left) };
-            match self.start_torrent(kind, id, target.clone(), pick.title.clone(), source, folder, true, replaces.clone(), vec![], this_try).await {
+            match self.start_torrent(kind, id, target.clone(), pick.title.clone(), source, folder, true, replaces.clone(), vec![], this_try, !pick.portuguese()).await {
                 Err(e) if e.root_cause().is::<tokio::time::error::Elapsed>() => {
                     warn!("{}: {} não achou fontes; tentando a próxima versão", target.title, pick.title);
                     dead.push(pick);
@@ -1399,12 +1443,14 @@ impl Orchestrator {
         self.qbit.remove_keep_files(&hash).await?;
         info!("assistir agora: {} — assumindo o download do qBittorrent ({:.0}%, {})", target.title, t.progress * 100.0, t.name);
         let remonitor = if kind == Kind::Movie { vec![] } else { episodes };
-        self.start_torrent(kind, id, target, t.name, source, folder, false, None, remonitor, ADD_TIMEOUT).await.map(Some)
+        self.start_torrent(kind, id, target, t.name, source, folder, false, None, remonitor, ADD_TIMEOUT, false).await.map(Some)
     }
 
     /// Põe o torrent no librqbit (arquivos em `folder`, que já podem ter parte
     /// baixada) e abre o "assistir" nele. `pack_select`: num pacote, baixar só
     /// o episódio — não num download assumido, que a pessoa pediu inteiro.
+    /// `foreign_audio`: o candidato não é em português — dispara em paralelo
+    /// a busca de uma dublagem avulsa (`chase_dub`) pra juntar na hora.
     #[allow(clippy::too_many_arguments)]
     async fn start_torrent(
         self: &Arc<Self>,
@@ -1418,9 +1464,11 @@ impl Orchestrator {
         replaces: Option<Replace>,
         remonitor: Vec<i64>,
         wait: Duration,
+        foreign_audio: bool,
     ) -> Result<Started> {
         let streamer = self.streamer()?.clone();
         let job_folder = folder.clone();
+        let episode = target.episode;
         let handle = self.add_torrent(&source, &folder, wait).await?;
         let (file_id, file_len, rel) = handle.with_metadata(|m| video_file(&m.file_infos, target.episode))?.context("o torrent não tem o vídeo")?;
         let many_files = handle.with_metadata(|m| m.file_infos.len())? > 1;
@@ -1466,6 +1514,7 @@ impl Orchestrator {
                 replaces,
                 subs: sub_files.iter().map(|(_, r)| job_folder.join(r)).collect(),
                 remonitor,
+                foreign_audio,
             },
             Some(handle.clone()),
         );
@@ -1486,6 +1535,15 @@ impl Orchestrator {
                     }
                 }
             });
+        }
+        // o vídeo não é dublado: a dublagem avulsa é buscada e baixada à
+        // parte, sem travar nem esperar o vídeo (decisão já tomada: as duas
+        // buscas correm independentes)
+        if foreign_audio {
+            job.set_dub(crate::dubsync::DubSync::SearchingDub);
+            let (orch, j) = (self.clone(), job.clone());
+            let chase = tokio::spawn(async move { orch.chase_dub(&j, episode).await });
+            job.set_dub_chase(chase);
         }
         streamer.jobs.lock().await.insert((kind, id), job.clone());
         streamer.save().await;
@@ -1701,6 +1759,152 @@ impl Orchestrator {
         let mut list: Vec<Candidate> = all_candidates(raw).into_iter().filter(|c| c.portuguese() && !bad_audio(&c.quality)).collect();
         list.sort_by_key(|c| (c.seeders == 0, c.size == 0, c.size));
         Ok(list)
+    }
+
+    /// Busca (sem travar o vídeo) a melhor dublagem avulsa de `job` — primeiro
+    /// a já guardada no cache (`dubcache.rs`, sem rede), senão a melhor fonte
+    /// de `dub_sources` (que já ignora seeders = 0 e ordena por qualidade).
+    async fn chase_dub(&self, job: &Arc<Job>, episode: Option<(i64, i64)>) -> DubChase {
+        let key = crate::autodub::key(job.info.kind, job.info.id);
+        if let Some((cached, path)) = self.cached_dub(&key).await
+            && path.exists()
+        {
+            info!("{}: dublagem avulsa do cache (sem buscar nos indexadores)", job.info.title);
+            return DubChase::Found(ChasedDub { file: path, title: cached.source_title, download: None });
+        }
+        let list = match self.dub_sources(job.info.kind, job.info.arr_id).await {
+            Ok(l) => l,
+            Err(e) => {
+                warn!("{}: busca de dublagem avulsa: {e:#}", job.info.title);
+                return DubChase::None;
+            }
+        };
+        let Some(c) = list.first() else {
+            info!("{}: nenhuma dublagem avulsa nas fontes", job.info.title);
+            return DubChase::None;
+        };
+        match self.download_dub(c, job.info.kind, job.info.id, episode).await {
+            Ok(chased) => DubChase::Found(chased),
+            Err(e) => {
+                warn!("{}: dublagem avulsa ({}): {e:#}", job.info.title, c.title);
+                DubChase::None
+            }
+        }
+    }
+
+    /// Baixa (só) a dublagem `c` numa pasta própria, separada do vídeo.
+    async fn download_dub(&self, c: &Candidate, kind: Kind, id: i64, episode: Option<(i64, i64)>) -> Result<ChasedDub> {
+        let streamer = self.streamer()?;
+        let stream_cfg = self.cfg.stream.as_ref().context("configure [stream]")?;
+        let source = self.fetch_source(&c.raw).await?;
+        let base = stream_cfg.download_dir.join(format!(".assistir-dublagem-{}-{id}", kind_path(kind)));
+        let folder = base.join(folder_name(&c.title));
+        let handle = tokio::time::timeout(DUB_CHASE_TIMEOUT, self.add_torrent(&source, &folder, ADD_TIMEOUT)).await.context("sem fontes a tempo")??;
+        let (file_id, _, rel) = handle.with_metadata(|m| video_file(&m.file_infos, episode))?.context("a dublagem avulsa não tem áudio")?;
+        if handle.with_metadata(|m| m.file_infos.len())? > 1 {
+            streamer.api.api_torrent_action_update_only_files(TorrentIdOrHash::Id(handle.id()), &HashSet::from([file_id])).await?;
+        }
+        tokio::time::timeout(DUB_CHASE_TIMEOUT, handle.wait_until_completed()).await.context("não baixou a tempo")??;
+        Ok(ChasedDub { file: folder.join(&rel), title: c.title.clone(), download: Some((handle, folder)) })
+    }
+
+    /// O `mux::Target` deste pedido — filme, pelo TMDB; episódio busca a
+    /// temporada/número no Sonarr, que o `JobInfo` do "assistir" não guarda.
+    async fn mux_target(&self, info: &JobInfo) -> Result<crate::mux::Target> {
+        match info.kind {
+            Kind::Movie => Ok(crate::mux::Target::Movie { tmdb: info.id, movie_id: info.arr_id }),
+            Kind::Episode => {
+                let sonarr = self.sonarr.as_ref().context("Sonarr não configurado")?;
+                let ep = sonarr.episode(info.arr_id).await?;
+                Ok(crate::mux::Target::Episode {
+                    episode_id: info.arr_id,
+                    series_id: info.series_id.context("episódio sem série")?,
+                    season: ep["seasonNumber"].as_i64().unwrap_or(0),
+                    episode: ep["episodeNumber"].as_i64().unwrap_or(0),
+                })
+            }
+            Kind::Series => bail!("\"assistir\" não é de uma série"),
+        }
+    }
+
+    /// Junta o vídeo de `job` (completo no disco) com a dublagem avulsa
+    /// `dub` — mesma sincronia (`check_sync`) e junção (`join`) do "Juntar
+    /// dublagem" — e importa o resultado no Radarr/Sonarr. Só junta se a
+    /// sincronia passar; o chamador decide o que fazer quando ela falha.
+    async fn try_join_dub(&self, job: &Job, dub_key: &str, dub: &ChasedDub) -> Result<()> {
+        let (v, d) = (self.probe_file(&job.info.host_file).await?, self.probe_file(&dub.file).await?);
+        let (pt, dtrack, vtrack) = crate::mux::pick_tracks(&v.tracks, &d.tracks)?;
+        let sync = self.check_sync(&job.info.host_file, &v, vtrack, &dub.file, &d, dtrack).await?;
+        let pt_track = d.tracks.iter().find(|t| t.n == pt).cloned().context("faixa da dublagem sumiu")?;
+        let target = self.mux_target(&job.info).await?;
+        let out = self.join(&target.label(), &job.info.host_file, &dub.file, &pt_track, &sync).await?;
+        self.cache_dub(dub_key, &out, &pt_track, &dub.title).await;
+        let old_file_id = job.info.replaces.as_ref().map(|r| r.file_id);
+        let imported = match target {
+            crate::mux::Target::Movie { .. } => self.import_joined(target, &job.info.title, old_file_id, &out).await,
+            crate::mux::Target::Episode { .. } => self.import_episode(target, &job.info.title, old_file_id, &out).await,
+        };
+        if let Some(dir) = out.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        imported
+    }
+
+    /// Espera a dublagem avulsa buscada em paralelo (se houver) e, passando a
+    /// sincronia, junta e importa o dual-áudio na hora. `true`: já importado
+    /// e pronto — o chamador não precisa do import normal (vídeo sozinho).
+    async fn join_parallel_dub(&self, job: &Arc<Job>) -> bool {
+        let Some(handle) = job.take_dub_chase() else { return false };
+        let dub = match handle.await {
+            Ok(DubChase::Found(d)) => d,
+            Ok(DubChase::None) => return false,
+            Err(e) => {
+                warn!("{}: busca de dublagem avulsa: {e:#}", job.info.title);
+                return false;
+            }
+        };
+        let key = crate::autodub::key(job.info.kind, job.info.id);
+        let result = self.try_join_dub(job, &key, &dub).await;
+        if let Ok(s) = self.streamer() {
+            discard_chased_dub(s, &dub).await;
+        }
+        match result {
+            Ok(()) => true,
+            Err(e) => {
+                warn!("{}: dublagem avulsa não serviu ({e:#}); seguindo sem ela", job.info.title);
+                false
+            }
+        }
+    }
+
+    /// Pede ao Bazarr a legenda em português deste pedido (filme ou episódio).
+    async fn search_portuguese_subtitle_for(&self, info: &JobInfo) -> Result<()> {
+        let bazarr = self.bazarr.as_ref().context("Bazarr não configurado")?;
+        match info.kind {
+            Kind::Movie => bazarr.search_portuguese_subtitle(Some(info.arr_id), None).await,
+            Kind::Episode => bazarr.search_portuguese_subtitle(None, Some((info.series_id.context("episódio sem série")?, info.arr_id))).await,
+            Kind::Series => bail!("\"assistir\" não é de uma série"),
+        }
+    }
+
+    /// Garante legenda em português antes de um vídeo sem dublagem ficar
+    /// "pronto pra assistir": sem ela já no disco, dispara uma única busca no
+    /// Bazarr e espera aparecer (relendo `crate::subs::external`, sem rede
+    /// nova) — nunca libera o inglês sem legenda em português.
+    async fn ensure_portuguese_subtitle(&self, job: &Arc<Job>) -> Result<()> {
+        if has_portuguese_subtitle(job) {
+            return Ok(());
+        }
+        job.set_dub(crate::dubsync::DubSync::SearchingSubtitle);
+        self.search_portuguese_subtitle_for(&job.info).await.context("busca de legenda no Bazarr")?;
+        let deadline = Instant::now() + SUBTITLE_WAIT_TIMEOUT;
+        while Instant::now() < deadline {
+            tokio::time::sleep(SUBTITLE_POLL_PAUSE).await;
+            if has_portuguese_subtitle(job) {
+                return Ok(());
+            }
+        }
+        bail!("legenda em português não apareceu em {} min depois da busca no Bazarr", SUBTITLE_WAIT_TIMEOUT.as_secs() / 60)
     }
 
     /// Depois de uma troca: o torrent que semeava o arquivo antigo sai do
@@ -2211,12 +2415,30 @@ async fn finish(orch: Arc<Orchestrator>, job: Arc<Job>) {
         }
     }
     if job.phase().0 == Phase::Importing {
-        // a dublagem é medida antes: com atraso, entra a cópia corrigida
+        // o vídeo não era dublado: a dublagem avulsa buscada em paralelo (se
+        // achou e sincronizou) já junta e importa o dual-áudio na hora —
+        // sem passar pelo import normal (que entraria só com o inglês)
+        if orch.join_parallel_dub(&job).await {
+            discard_original_video(&orch, &job).await;
+            info!("{}: dublagem avulsa juntada na hora; biblioteca atualizada", job.info.title);
+            return;
+        }
+        // a dublagem (embutida, dual áudio) é medida antes: com atraso, entra
+        // a cópia corrigida
         let sync = orch.measure_dub(&job.info.host_file, job.info.file_len).await;
         crate::dubsync::log_sync(&job.info.title, &sync);
         job.set_dub(sync);
         info!("{}: download completo, importando", job.info.title);
         if let Err(e) = import(&orch, &job).await {
+            warn!("{}: {e:#}", job.info.title);
+            set(Phase::Failed, Some(format!("{e:#}")));
+            return;
+        }
+        // sem dublagem: nunca libera o inglês sem legenda em português —
+        // uma busca no Bazarr e espera ela aparecer no disco
+        if job.info.foreign_audio
+            && let Err(e) = orch.ensure_portuguese_subtitle(&job).await
+        {
             warn!("{}: {e:#}", job.info.title);
             set(Phase::Failed, Some(format!("{e:#}")));
             return;
@@ -2230,6 +2452,43 @@ async fn finish(orch: Arc<Orchestrator>, job: Arc<Job>) {
     if let Err(e) = hand_off(&orch, &job, &h).await {
         warn!("{}: {e:#}", job.info.title);
     }
+}
+
+/// Verdade quando já há, no disco, uma legenda externa em português para o
+/// vídeo deste pedido (`crate::subs::external`, sem rede).
+fn has_portuguese_subtitle(job: &Job) -> bool {
+    crate::subs::external(&job.info.host_file).iter().any(|s| s.lang.starts_with("pt"))
+}
+
+/// Tira do librqbit e apaga a dublagem avulsa baixada (não afeta a que veio
+/// do cache de `dubcache.rs`, que não tem torrent nem pasta próprios).
+async fn discard_chased_dub(streamer: &Streamer, dub: &ChasedDub) {
+    let Some((handle, folder)) = &dub.download else { return };
+    if let Err(e) = streamer.api.session().delete(TorrentIdOrHash::Id(handle.id()), true).await {
+        warn!("dublagem avulsa: não tirei o torrent do librqbit: {e:#}");
+    }
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+/// Depois de uma dublagem avulsa juntada na hora: quem ficou na biblioteca
+/// foi o arquivo juntado, não o vídeo original (em inglês) — ele sai do
+/// pedido, do librqbit e do disco, como `Streamer::cancel` faz numa troca.
+async fn discard_original_video(orch: &Orchestrator, job: &Arc<Job>) {
+    let Ok(streamer) = orch.streamer() else { return };
+    streamer.jobs.lock().await.remove(&(job.info.kind, job.info.id));
+    let handle = job.handle.lock().unwrap().take();
+    if let Some(h) = handle
+        && let Err(e) = streamer.api.session().delete(TorrentIdOrHash::Id(h.id()), true).await
+    {
+        warn!("{}: não tirei o torrent original do librqbit: {e:#}", job.info.title);
+    }
+    if let Some(f) = &job.info.torrent_file {
+        let _ = std::fs::remove_file(f);
+    }
+    if job.info.info_hash.is_some() {
+        let _ = std::fs::remove_dir_all(&job.info.folder);
+    }
+    streamer.save().await;
 }
 
 async fn import(orch: &Arc<Orchestrator>, job: &Arc<Job>) -> Result<()> {

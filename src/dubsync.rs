@@ -37,6 +37,12 @@ pub enum DubSync {
     Offset { seconds: f64 },
     /// não deu para medir (pontos discordam: cortes diferentes); toca como está
     Unknown { reason: String },
+    /// "assistir agora": procurando dublagem avulsa pra juntar com o vídeo
+    /// (vídeo escolhido sem português; busca em paralelo com o download)
+    SearchingDub,
+    /// "assistir agora": sem dublagem a tempo — esperando a legenda em
+    /// português aparecer (busca no Bazarr) antes de liberar o inglês
+    SearchingSubtitle,
 }
 
 impl DubSync {

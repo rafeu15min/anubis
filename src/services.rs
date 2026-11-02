@@ -317,6 +317,27 @@ impl Bazarr {
         }
         Ok(())
     }
+
+    /// Pede pro Bazarr baixar a legenda em português (Brasil) de um filme
+    /// (`movie_id`: id do Radarr) ou de um episódio (`series_episode`:
+    /// (id da série, id do episódio) no Sonarr) — uma chamada só, que ele
+    /// resolve buscando nos provedores já configurados. `PATCH
+    /// movies|episodes/subtitles`, campos e código do idioma ("pb" =
+    /// Portuguese (Brazil), ver `custom_lang.py` do Bazarr) conforme a API
+    /// oficial dele (`bazarr/api/{movies,episodes}/*_subtitles.py`).
+    pub async fn search_portuguese_subtitle(&self, movie_id: Option<i64>, series_episode: Option<(i64, i64)>) -> Result<()> {
+        let (path, mut form): (&str, Vec<(&str, String)>) = match (movie_id, series_episode) {
+            (Some(radarr_id), None) => ("movies/subtitles", vec![("radarrid", radarr_id.to_string())]),
+            (None, Some((series_id, episode_id))) => ("episodes/subtitles", vec![("seriesid", series_id.to_string()), ("episodeid", episode_id.to_string())]),
+            _ => bail!("informe o filme ou a série + episódio, não os dois (nem nenhum)"),
+        };
+        form.extend([("language", "pb".to_owned()), ("forced", "False".to_owned()), ("hi", "False".to_owned())]);
+        let res = counted(self.http.patch(format!("{}/api/{path}", self.base)).header("X-API-KEY", &self.key).form(&form)).send().await.context("Bazarr: sem resposta")?;
+        if !res.status().is_success() {
+            bail!("Bazarr: HTTP {}", res.status());
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------- TMDB

@@ -925,6 +925,12 @@ async fn arr_event(State(s): State<AppState>, Query(q): Query<HookToken>, header
         let ev = ev.clone();
         tokio::spawn(async move { orch.autodub_after_import(&ev).await });
     }
+    if ev["eventType"] == "Grab" {
+        // antes de baixar: protege uma dublagem já guardada de upgrade que a perderia
+        let orch = s.orch.clone();
+        let ev = ev.clone();
+        tokio::spawn(async move { orch.guard_grab(&ev).await });
+    }
     if ev["eventType"] == "Download"
         && let Some(path) = ev["movie"]["folderPath"].as_str().or(ev["series"]["path"].as_str())
     {

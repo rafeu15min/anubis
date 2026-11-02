@@ -17,6 +17,7 @@ mod bitmagnet;
 mod config;
 mod discover;
 mod drive;
+mod dubcache;
 mod estudo;
 mod disk;
 mod episode_avail;

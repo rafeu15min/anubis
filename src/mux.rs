@@ -107,7 +107,7 @@ impl Target {
         }
     }
     /// para nomes de pasta e de container
-    fn label(&self) -> String {
+    pub(crate) fn label(&self) -> String {
         match *self {
             Target::Movie { tmdb, .. } => format!("{tmdb}"),
             Target::Episode { episode_id, .. } => format!("ep{episode_id}"),
@@ -297,7 +297,7 @@ pub(crate) fn is_portuguese(t: &Track) -> bool {
 /// (faixa PT-BR da dublagem, faixa da dublagem comparada, faixa do vídeo comparada).
 /// Numa dublagem "dual áudio", o original dela comparado com o do vídeo tem
 /// as mesmas vozes e dá o pico mais nítido; sem ele, compara a própria dublagem.
-fn pick_tracks(video: &[Track], dub: &[Track]) -> Result<(usize, usize, usize)> {
+pub(crate) fn pick_tracks(video: &[Track], dub: &[Track]) -> Result<(usize, usize, usize)> {
     let pt = match dub.iter().find(|t| is_portuguese(t)) {
         Some(t) => t.n,
         None if dub.len() == 1 => dub[0].n,
@@ -313,7 +313,7 @@ fn pick_tracks(video: &[Track], dub: &[Track]) -> Result<(usize, usize, usize)> 
 
 /// Layout AAC padrão para `channels` canais (e quantos ficam): até 2 como
 /// vêm, mais que isso em 5.1 — o maior que os navegadores tocam.
-fn aac_layout(channels: u32) -> (&'static str, u32) {
+pub(crate) fn aac_layout(channels: u32) -> (&'static str, u32) {
     match channels {
         0 | 1 => ("mono", 1),
         2 => ("stereo", 2),
@@ -452,7 +452,7 @@ impl Orchestrator {
     /// legendas originais. A dublagem é recodificada (AAC): cortar o atraso e
     /// ajustar a velocidade com precisão pede filtro, e copiar um áudio
     /// "cortado" dependeria de onde caem os pacotes.
-    async fn join(&self, label: &str, video: &Path, dub: &Path, pt: &Track, sync: &SyncReport) -> Result<PathBuf> {
+    pub(crate) async fn join(&self, label: &str, video: &Path, dub: &Path, pt: &Track, sync: &SyncReport) -> Result<PathBuf> {
         let stream_cfg = self.cfg.stream.as_ref().context("configure [stream]")?;
         let name = format!("{} (brazilian)", folder_name(video.file_stem().and_then(|s| s.to_str()).unwrap_or("filme")));
         let dir = stream_cfg.download_dir.join(&name);
@@ -686,11 +686,17 @@ impl Orchestrator {
         job.set(Step::Joining, None);
         let pt = d.tracks.iter().find(|t| t.n == pt).cloned().context("faixa da dublagem sumiu")?;
         let out = self.join(&info.target.label(), video, dub, &pt, &sync).await?;
+        // faixa PT-BR já sincronizada: guarda pra reaproveitar se o vídeo
+        // trocar de novo depois (upgrade de qualidade do Sonarr/Radarr),
+        // sem precisar buscar e baixar dublagem de novo nos indexadores
+        let (kind, id) = info.target.key();
+        self.cache_dub(&crate::autodub::key(kind, id), &out, &pt, &info.title).await;
 
         job.set(Step::Importing, None);
+        let old_file_id = info.library.as_ref().map(|l| l.file_id);
         let imported = match info.target {
-            Target::Movie { .. } => self.import_joined(&info, &out).await,
-            Target::Episode { .. } => self.import_episode(&info, &out).await,
+            Target::Movie { .. } => self.import_joined(info.target, &info.title, old_file_id, &out).await,
+            Target::Episode { .. } => self.import_episode(info.target, &info.title, old_file_id, &out).await,
         };
         if let Some(dir) = out.parent() {
             let _ = std::fs::remove_dir_all(dir);
@@ -709,9 +715,10 @@ impl Orchestrator {
     }
 
     /// Import manual no Radarr: o idioma vai marcado (PT-BR + o original), sem
-    /// depender do nome do arquivo.
-    async fn import_joined(&self, info: &MuxInfo, out: &Path) -> Result<()> {
-        let Target::Movie { movie_id, .. } = info.target else { bail!("não é filme") };
+    /// depender do nome do arquivo. `old_file_id`: o arquivo trocado (filme já
+    /// na biblioteca), pra saber quando o Radarr terminou de importar.
+    pub(crate) async fn import_joined(&self, target: Target, title: &str, old_file_id: Option<i64>, out: &Path) -> Result<()> {
+        let Target::Movie { movie_id, .. } = target else { bail!("não é filme") };
         let radarr = self.radarr.as_ref().context("Radarr não configurado")?;
         let folder = self.cfg.container_path(out.parent().context("arquivo sem pasta")?).context("a pasta de download está fora dos [[paths]]")?;
         // só a pasta: com movieId o Radarr lista a pasta do filme na biblioteca
@@ -722,7 +729,7 @@ impl Orchestrator {
             .and_then(|a| a.iter().find(|i| i["path"].as_str().is_some_and(|p| p.ends_with(name))))
             .context("o Radarr não viu o arquivo juntado")?;
         if let Some(r) = item["rejections"].as_array().filter(|r| !r.is_empty()) {
-            warn!("{}: o Radarr apontou {r:?} (import manual segue mesmo assim)", info.title);
+            warn!("{title}: o Radarr apontou {r:?} (import manual segue mesmo assim)");
         }
         let mut languages = vec![json!({ "id": RADARR_PT_BR, "name": "Portuguese (Brazil)" })];
         languages.extend(
@@ -736,12 +743,11 @@ impl Orchestrator {
             "releaseGroup": item["releaseGroup"],
             "indexerFlags": 0,
         });
-        let old = info.library.as_ref().map(|l| l.file_id);
         radarr.send_json(Method::POST, "command", &json!({ "name": "ManualImport", "files": [file], "importMode": "move" })).await?;
         for _ in 0..120 {
             tokio::time::sleep(Duration::from_secs(5)).await;
             let now = radarr.movie(movie_id).await?["movieFile"]["id"].as_i64();
-            if !out.exists() && now.is_some() && now != old {
+            if !out.exists() && now.is_some() && now != old_file_id {
                 return radarr.set_movie_monitored(movie_id, true).await;
             }
         }
@@ -749,8 +755,8 @@ impl Orchestrator {
     }
 
     /// O mesmo no Sonarr, dizendo de que série e episódio é.
-    async fn import_episode(&self, info: &MuxInfo, out: &Path) -> Result<()> {
-        let Target::Episode { episode_id, series_id, .. } = info.target else { bail!("não é episódio") };
+    pub(crate) async fn import_episode(&self, target: Target, title: &str, old_file_id: Option<i64>, out: &Path) -> Result<()> {
+        let Target::Episode { episode_id, series_id, .. } = target else { bail!("não é episódio") };
         let sonarr = self.sonarr.as_ref().context("Sonarr não configurado")?;
         let folder = self.cfg.container_path(out.parent().context("arquivo sem pasta")?).context("a pasta de download está fora dos [[paths]]")?;
         let items = sonarr.get_json(&format!("manualimport?folder={}&filterExistingFiles=false", url_encode(&folder))).await?;
@@ -759,6 +765,7 @@ impl Orchestrator {
             .as_array()
             .and_then(|a| a.iter().find(|i| i["path"].as_str().is_some_and(|p| p.ends_with(name))))
             .context("o Sonarr não viu o arquivo juntado")?;
+        let _ = title;
         let mut languages = vec![json!({ "id": SONARR_PT_BR, "name": "Portuguese (Brazil)" })];
         languages.extend(
             item["languages"].as_array().into_iter().flatten().filter(|l| l["id"].as_i64().is_some_and(|id| id > 0) && !l["name"].as_str().unwrap_or_default().starts_with("Portuguese")).cloned(),
@@ -768,17 +775,16 @@ impl Orchestrator {
             "seriesId": series_id,
             "episodeIds": [episode_id],
             "quality": item["quality"],
+            "releaseType": "singleEpisode",
             "languages": languages,
             "releaseGroup": item["releaseGroup"],
-            "releaseType": "singleEpisode",
             "indexerFlags": 0,
         });
-        let old = info.library.as_ref().map(|l| l.file_id);
         sonarr.send_json(Method::POST, "command", &json!({ "name": "ManualImport", "files": [file], "importMode": "move" })).await?;
         for _ in 0..120 {
             tokio::time::sleep(Duration::from_secs(5)).await;
             let now = sonarr.episode(episode_id).await?["episodeFileId"].as_i64().filter(|id| *id > 0);
-            if !out.exists() && now.is_some() && now != old {
+            if !out.exists() && now.is_some() && now != old_file_id {
                 return sonarr.monitor_episodes(&[episode_id]).await;
             }
         }
@@ -883,9 +889,8 @@ mod tests {
         }
         // opcional: entrega a um filme de teste do Radarr (apague depois)
         if let Ok(id) = std::env::var("IMPORT_MOVIE_ID") {
-            let src = Source { title: String::new(), info_hash: String::new(), magnet: None, torrent_file: None, folder: PathBuf::new(), file_id: 0, only_file: false, host_file: PathBuf::new() };
-            let info = MuxInfo { target: Target::Movie { tmdb: 0, movie_id: id.parse().unwrap() }, title: "teste".into(), video: Some(src.clone()), library: None, audio: src, step: Step::Importing, error: None };
-            orch.import_joined(&info, &out).await.unwrap();
+            let movie_id: i64 = id.parse().unwrap();
+            orch.import_joined(Target::Movie { tmdb: 0, movie_id }, "teste", None, &out).await.unwrap();
             let file = &orch.radarr.as_ref().unwrap().movie(id.parse().unwrap()).await.unwrap()["movieFile"];
             eprintln!("importado: {} · idiomas {}", file["path"], file["languages"]);
         }

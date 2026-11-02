@@ -16,10 +16,11 @@
 //!   assiste não divide a internet) e com pausa entre as buscas, que os
 //!   indexadores castigam rajadas.
 
-use crate::mux::{LibraryVideo, Step, Target};
+use crate::mux::{LibraryVideo, Step, Target, pick_tracks};
 use crate::orchestrator::Orchestrator;
 use crate::search::Kind;
-use anyhow::{Context, Result};
+use crate::services::Method;
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -81,7 +82,7 @@ impl Item {
     }
 }
 
-fn key(kind: Kind, id: i64) -> String {
+pub(crate) fn key(kind: Kind, id: i64) -> String {
     format!("{}:{id}", if kind == Kind::Movie { "movie" } else { "episode" })
 }
 
@@ -210,6 +211,51 @@ impl Orchestrator {
         }
     }
 
+    /// Webhook "Grab": se o título já tem dublagem guardada (cache) e a
+    /// release pega não indica português, tira ela da fila antes de baixar —
+    /// evita que um upgrade de qualidade pague o preço de perder a
+    /// dublagem (ver `dubcache.rs`). Sem confirmação clara do idioma (parse
+    /// falhou), deixa passar: uma regressão rara o autodub conserta depois;
+    /// travar um upgrade legítimo à toa é pior.
+    pub async fn guard_grab(&self, ev: &Value) {
+        let release_title = ev["release"]["releaseTitle"].as_str().unwrap_or_default();
+        let Some(download_id) = ev["downloadId"].as_str() else { return };
+        let (arr, kind, dub_key, filter) = if !ev["movie"].is_null() {
+            let Some(tmdb) = ev["movie"]["tmdbId"].as_i64() else { return };
+            let Some(movie_id) = ev["movie"]["id"].as_i64() else { return };
+            (self.radarr.as_ref(), Kind::Movie, key(Kind::Movie, tmdb), format!("movieId={movie_id}"))
+        } else {
+            let Some(ep) = ev["episodes"].as_array().and_then(|a| a.first()) else { return };
+            let Some(episode_id) = ep["id"].as_i64() else { return };
+            let Some(series_id) = ev["series"]["id"].as_i64() else { return };
+            (self.sonarr.as_ref(), Kind::Episode, key(Kind::Episode, episode_id), format!("seriesId={series_id}"))
+        };
+        let Some(arr) = arr else { return };
+        if self.cached_dub(&dub_key).await.is_none() {
+            return; // sem dublagem guardada: nada a proteger, upgrade livre
+        }
+        let has_pt = match arr.parse(release_title).await {
+            Ok(p) => {
+                let info = if kind == Kind::Movie { &p["parsedMovieInfo"] } else { &p["parsedEpisodeInfo"] };
+                info["languages"].as_array().into_iter().flatten().any(|l| l["name"].as_str().is_some_and(|n| n.starts_with("Portuguese")))
+            }
+            Err(e) => {
+                warn!("guarda de dublagem: não confirmei o idioma de \"{release_title}\": {e:#}");
+                return;
+            }
+        };
+        if has_pt {
+            return; // a release pega também tem português: upgrade legítimo
+        }
+        let Ok(queue) = arr.queue(&filter).await else { return };
+        let Some(qid) = queue.iter().find(|q| q["downloadId"].as_str() == Some(download_id)).and_then(|q| q["id"].as_i64()) else { return };
+        if let Err(e) = arr.send_json(Method::DELETE, &format!("queue/{qid}?blocklist=true&removeFromClient=true"), &Value::Null).await {
+            warn!("guarda de dublagem: não tirei \"{release_title}\" da fila: {e:#}");
+            return;
+        }
+        warn!("guarda de dublagem: bloqueado \"{release_title}\" (sem português) — o título já tem dublagem guardada");
+    }
+
     /// O que a dublagem automática sabe de cada título (para conferir).
     pub async fn autodub_state(&self) -> Value {
         let state = self.autodub.state.lock().await.clone().unwrap_or_default();
@@ -292,9 +338,45 @@ impl Orchestrator {
         Ok(())
     }
 
+    /// Tenta reaproveitar a dublagem já guardada no cache (de uma junção
+    /// anterior), resincronizando-a contra o vídeo atual — mesma sincronia e
+    /// junção do "Juntar dublagem", sem buscar nem baixar nada de fora.
+    async fn try_cached_dub(&self, item: &Item) -> Result<()> {
+        let (_, audio) = self.cached_dub(&item.key()).await.context("sem dublagem em cache")?;
+        let host = self.cfg.host_path(&item.path);
+        if !host.exists() {
+            bail!("arquivo da biblioteca ausente no disco");
+        }
+        if !audio.exists() {
+            bail!("arquivo do cache ausente no disco");
+        }
+        let (v, d) = (self.probe_file(&host).await?, self.probe_file(&audio).await?);
+        let (pt, dtrack, vtrack) = pick_tracks(&v.tracks, &d.tracks)?;
+        let sync = self.check_sync(&host, &v, vtrack, &audio, &d, dtrack).await?;
+        let pt_track = d.tracks.iter().find(|t| t.n == pt).cloned().context("faixa da dublagem sumiu")?;
+        let out = self.join(&item.target.label(), &host, &audio, &pt_track, &sync).await?;
+        let imported = match item.target {
+            Target::Movie { .. } => self.import_joined(item.target, &item.title, Some(item.file_id), &out).await,
+            Target::Episode { .. } => self.import_episode(item.target, &item.title, Some(item.file_id), &out).await,
+        };
+        if let Some(dir) = out.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        imported
+    }
+
     /// Procura e embute a dublagem de um título; anota o resultado.
     async fn dub_one(self: &Arc<Self>, item: &Item) {
         let k = item.key();
+        if self.cached_dub(&k).await.is_some() {
+            match self.try_cached_dub(item).await {
+                Ok(()) => {
+                    info!("{}: dublagem reaproveitada do cache (sem buscar nos indexadores)", item.title);
+                    return self.set_entry(&k, None).await;
+                }
+                Err(e) => warn!("{}: dublagem em cache não serviu: {e:#}", item.title),
+            }
+        }
         let mut entry = self.entry(&k).await;
         let t = now();
         entry.failed.retain(|_, at| t - *at < FORGET_FAILED);

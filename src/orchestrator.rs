@@ -30,6 +30,9 @@ pub struct Orchestrator {
     pub(crate) muxes: Mutex<HashMap<(crate::search::Kind, i64), std::sync::Arc<crate::mux::MuxJob>>>,
     /// a dublagem automática dos títulos da biblioteca sem português
     pub(crate) autodub: crate::autodub::AutoDub,
+    /// faixa PT-BR já sincronizada de dublagens juntadas antes, pela melhor
+    /// qualidade de áudio vista (independente da qualidade de vídeo)
+    pub(crate) dubcache: crate::dubcache::DubCache,
     /// central de estado (pedidos e downloads) que as rotas consultam
     pub(crate) live: crate::live::Live,
     /// listas do TMDB da vitrine (6 h) e ids do TVDB das séries
@@ -89,6 +92,7 @@ impl Orchestrator {
             streamer,
             muxes: Mutex::new(HashMap::new()),
             autodub: Default::default(),
+            dubcache: Default::default(),
             live: crate::live::Live::default(),
             showcase_cache: crate::discover::Cache::default(),
             for_you_cache: crate::foryou::Cache::default(),

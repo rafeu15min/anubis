@@ -6,10 +6,21 @@ systemd no host.
 
 ## O que faz hoje
 
-**Gerência de armazenamento.** Quando o RAID0 passa de 85% de uso, apaga os
-vídeos mais antigos (pela data em que entraram na biblioteca) até voltar a 75%.
-Pula o que chegou há menos de 7 dias e as séries ou filmes que alguém está
-assistindo ou deixou pela metade no Jellyfin.
+**Gerência de armazenamento.** Quando o RAID0 passa de 85% de uso, apaga
+primeiro o que já foi visto até o fim e depois os vídeos mais antigos (pela data
+em que entraram na biblioteca), até voltar a 75%. "Visto" é o filme marcado como
+assistido no Jellyfin por algum usuário (o player do Anubis marca aos 90%), ou a
+temporada com 75% dos episódios vistos incluindo os primeiros e os últimos (1
+episódio de ponta até 4 na temporada, 2 até 8, 3 daí em diante). Temporada que
+não chega lá cai na regra do mais antigo. Pula o que chegou há menos de 7 dias e
+as séries ou filmes que alguém está assistindo ou deixou pela metade no Jellyfin.
+
+**Espaço para jogos do vault-sync.** `POST /storage/prune` com
+`{"bytes_needed": N}` libera N bytes e deixa o disco com no máximo 85% usado
+depois do jogo, pela mesma ordem (visto primeiro). Se a regra normal não bastar,
+repete sem a idade mínima de 7 dias; o que está sendo assistido nunca sai.
+Só funciona com `dry_run = false` (com `true` responde 409). A resposta traz
+`plan.short = true` quando nem assim cabe.
 
 Download e biblioteca são hardlinks do mesmo dado: apagar só o vídeo da
 biblioteca não libera espaço enquanto o torrent continua semeando. Por isso o
@@ -335,10 +346,11 @@ pé com o PC desligado com `ignore-carrier` no NetworkManager do FeuVault
 | `GET /storage` | uso do disco, regras e o último ciclo executado |
 | `GET /storage/plan` | o que seria apagado agora (não apaga nada) |
 | `POST /storage/run` | roda um ciclo agora (respeita `dry_run`) |
+| `POST /storage/prune` | `{"bytes_needed": N}`: abre espaço para um jogo do vault-sync (só com `dry_run = false`) |
 | `POST /hooks/torrent-finished` | gatilho do qBittorrent ao concluir um download |
 | `POST /hooks/arr?token=T` | webhook do Radarr/Sonarr: a central de estado refaz as listas na hora |
 
-`POST /storage/run` e o gancho do qBittorrent exigem
+`POST /storage/run`, `POST /storage/prune` e o gancho do qBittorrent exigem
 `Authorization: Bearer <token>`. A busca e os pedidos ficam abertos na rede
 local: pedir não apaga nada e as regras de qualidade são as do Radarr/Sonarr.
 

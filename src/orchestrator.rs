@@ -6,12 +6,15 @@ use crate::disk;
 use crate::planner::{self, Media, MediaRef, Plan, Rules, Torrent, TorrentFile, Watching};
 use crate::services::{Arr, Bazarr, Jellyfin, QBittorrent, Tmdb};
 use crate::stream::Streamer;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 use std::collections::HashMap;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
+
+/// Uso máximo do disco (%) depois de um jogo do vault-sync entrar.
+const ROOM_TARGET_PERCENT: f64 = 85.0;
 
 pub struct Orchestrator {
     pub cfg: Config,
@@ -144,6 +147,12 @@ impl Orchestrator {
             return Ok(report);
         }
 
+        self.apply(&mut report).await;
+        Ok(report)
+    }
+
+    /// Executa o plano de `report`: biblioteca, torrent, aviso ao Jellyfin.
+    async fn apply(&self, report: &mut Report) {
         let mut gone = Vec::new(); // caminhos (do Jellyfin) apagados com sucesso
         for d in &report.plan.deletions {
             // primeiro a biblioteca: se o torrent falhar depois, o próximo
@@ -180,6 +189,33 @@ impl Orchestrator {
         }
         report.used_percent_after = disk::usage(&self.cfg.storage.path).ok().map(|u| u.used_percent());
         info!("limpeza: {} apagados, {} erros, uso agora {:.1}%", report.done.len(), report.errors.len(), report.used_percent_after.unwrap_or(f64::NAN));
+    }
+
+    /// Pedido de espaço do vault-sync: libera `bytes_needed` e deixa o disco
+    /// com no máximo `ROOM_TARGET_PERCENT` % usado depois de o jogo entrar.
+    /// Primeiro pela regra normal (já visto, depois o mais antigo, respeitando
+    /// a idade mínima); se não bastar, apaga sem a idade mínima até caber.
+    /// Nunca toca no que está sendo assistido. Só roda com `dry_run = false`.
+    pub async fn make_room(&self, bytes_needed: u64) -> Result<Report> {
+        if self.cfg.storage.dry_run {
+            bail!("storage.dry_run = true: a poda sob pedido só funciona com dry_run = false");
+        }
+        let _one_at_a_time = self.running.lock().await;
+        let usage = disk::usage(&self.cfg.storage.path)?;
+        let (library, torrents, watching) = self.inventory().await?;
+        let rules = Rules { start_percent: 0.0, stop_percent: ROOM_TARGET_PERCENT, min_age: self.rules().min_age };
+        let now = Utc::now();
+        let mut plan = planner::plan_with_room(usage, library.clone(), &torrents, &watching, rules, now, bytes_needed);
+        if plan.short {
+            let relaxed = Rules { min_age: Duration::zero(), ..rules };
+            plan = planner::plan_with_room(usage, library, &torrents, &watching, relaxed, now, bytes_needed);
+        }
+        let mut report = Report { at: now, dry_run: false, plan, done: vec![], errors: vec![], used_percent_after: None };
+        if report.plan.deletions.is_empty() {
+            return Ok(report);
+        }
+        self.apply(&mut report).await;
+        *self.last.lock().await = serde_json::to_value(&report).ok();
         Ok(report)
     }
 
@@ -202,7 +238,8 @@ impl Orchestrator {
                     let es = eps.remove(&f.id).unwrap_or_default();
                     let code = es.iter().map(|(_, s, n)| format!("S{s:02}E{n:02}")).collect::<Vec<_>>().join("-");
                     let media = MediaRef::Episode { file_id: f.id, series_id: f.series_id, episode_ids: es.iter().map(|e| e.0).collect() };
-                    library.extend(self.media(media, format!("{} {code}", series.title), &f.path, f.date_added));
+                    let slot = es.iter().map(|(_, s, n)| (*s, *n)).min();
+                    library.extend(self.media(media, format!("{} {code}", series.title), &f.path, f.date_added, slot));
                 }
             }
         }
@@ -213,7 +250,7 @@ impl Orchestrator {
                     Some(y) => format!("{} ({y})", m.title),
                     None => m.title,
                 };
-                library.extend(self.media(MediaRef::Movie { file_id: f.id, movie_id: m.id }, title, &f.path, f.date_added));
+                library.extend(self.media(MediaRef::Movie { file_id: f.id, movie_id: m.id }, title, &f.path, f.date_added, None));
             }
         }
 
@@ -234,17 +271,18 @@ impl Orchestrator {
             torrents.push(Torrent { hash: t.hash, name: t.name, files });
         }
 
-        let watching = Watching { paths: self.jellyfin.watching().await?.iter().map(|p| self.cfg.host_path_from_jellyfin(p)).collect() };
+        let host = |paths: Vec<String>| paths.iter().map(|p| self.cfg.host_path_from_jellyfin(p)).collect();
+        let watching = Watching { paths: host(self.jellyfin.watching().await?), played: host(self.jellyfin.played().await?) };
         Ok((library, torrents, watching))
     }
 
     /// Junta o que a API diz com o que o disco diz; `None` se o arquivo sumiu.
-    fn media(&self, media: MediaRef, title: String, path: &str, added: DateTime<Utc>) -> Option<Media> {
+    fn media(&self, media: MediaRef, title: String, path: &str, added: DateTime<Utc>, slot: Option<(i64, i64)>) -> Option<Media> {
         let host = self.cfg.host_path(path);
         let Some(id) = disk::file_id(&host) else {
             warn!("{title}: arquivo não encontrado em {}", host.display());
             return None;
         };
-        Some(Media { media, title, path: host, size: id.size, added, inode: id.inode, nlink: id.nlink })
+        Some(Media { media, title, path: host, size: id.size, added, inode: id.inode, nlink: id.nlink, slot })
     }
 }

@@ -782,6 +782,19 @@ impl Jellyfin {
         Ok(paths)
     }
 
+    /// Caminhos (como o Jellyfin os vê) dos vídeos que algum usuário já
+    /// marcou como assistidos (o player do Anubis marca aos 90 %).
+    pub async fn played(&self) -> Result<Vec<String>> {
+        let users: Vec<User> = send(self.req(Method::GET, "Users"), "Jellyfin usuários").await?;
+        let mut paths = Vec::new();
+        for u in users {
+            let path = format!("Items?userId={}&Recursive=true&IncludeItemTypes=Movie,Episode&Filters=IsPlayed&Fields=Path&EnableTotalRecordCount=false", u.id);
+            let items: Items = send(self.req(Method::GET, &path), "Jellyfin assistidos").await?;
+            paths.extend(items.items.into_iter().filter_map(|i| i.path));
+        }
+        Ok(paths)
+    }
+
     /// Id do item (filme ou série) cuja pasta é `folder` (caminho do Jellyfin).
     pub async fn find_item(&self, kind: &str, title: &str, folder: &str) -> Result<Option<String>> {
         #[derive(Deserialize)]

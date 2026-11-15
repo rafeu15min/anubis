@@ -44,12 +44,14 @@
 //! GET  /storage                 — uso do disco, regras e o último ciclo
 //! GET  /storage/plan            — o que seria apagado agora (não apaga)
 //! POST /storage/run             — roda um ciclo agora (respeita dry_run)
+//! POST /storage/prune           — {"bytes_needed": N}: libera espaço para um jogo do vault-sync
+//!                                  (já visto primeiro; só com dry_run = false)
 //! POST /hooks/torrent-finished  — gatilho do qBittorrent ao concluir um download
 //! POST /hooks/arr?token=T       — webhook do Radarr/Sonarr: a central refaz as listas
 //! /kosync/…                     — progresso de leitura do KOReader (src/kosync.rs)
 //! /leitura/…                    — página de leitura, separada da de vídeo (src/leitura.rs)
 //!
-//! `/storage/run` e o gancho exigem `Authorization: Bearer <token>` quando há
+//! `/storage/run`, `/storage/prune` e o gancho exigem `Authorization: Bearer <token>` quando há
 //! token na config. A busca e os pedidos ficam abertos na rede local: pedir um
 //! filme não apaga nada, e as regras de qualidade continuam as do Radarr/Sonarr.
 
@@ -135,6 +137,7 @@ pub fn router(state: AppState) -> Router {
         .route("/storage", get(storage))
         .route("/storage/plan", get(plan))
         .route("/storage/run", post(run))
+        .route("/storage/prune", post(prune))
         .route("/hooks/torrent-finished", post(torrent_finished))
         .route("/hooks/arr", post(arr_event))
         // a página avisa que alguém está mexendo nela (ver `counts_as_use`)
@@ -233,6 +236,24 @@ async fn run(State(s): State<AppState>, headers: HeaderMap) -> Response {
         return error(StatusCode::UNAUTHORIZED, "token inválido");
     }
     report(s.orch.cycle(true).await)
+}
+
+#[derive(serde::Deserialize)]
+struct PruneBody {
+    bytes_needed: u64,
+}
+
+async fn prune(State(s): State<AppState>, headers: HeaderMap, Json(b): Json<PruneBody>) -> Response {
+    if !authorized(&s, &headers) {
+        return error(StatusCode::UNAUTHORIZED, "token inválido");
+    }
+    if b.bytes_needed == 0 {
+        return error(StatusCode::BAD_REQUEST, "bytes_needed precisa ser maior que zero");
+    }
+    if s.orch.cfg.storage.dry_run {
+        return error(StatusCode::CONFLICT, "storage.dry_run = true: a poda sob pedido só funciona com dry_run = false");
+    }
+    report(s.orch.make_room(b.bytes_needed).await)
 }
 
 #[derive(serde::Deserialize)]

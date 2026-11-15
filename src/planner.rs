@@ -2,7 +2,10 @@
 //!
 //! Regras (combinadas com o Rafeu):
 //! - só age com o disco acima de `start_percent`, e para ao chegar em `stop_percent`;
-//! - apaga do mais antigo para o mais novo, pela data em que entrou na biblioteca;
+//! - apaga primeiro o que já foi visto até o fim (filme com a flag "assistido" do
+//!   Jellyfin; temporada com 75 % dos episódios vistos, incluindo os primeiros e os
+//!   últimos), e depois o resto, do mais antigo para o mais novo, pela data em que
+//!   entrou na biblioteca. Série que não atinge a regra de "vista" cai no resto;
 //! - pula o que chegou há menos de `min_age`, o que está sendo assistido e as
 //!   séries com algum episódio em andamento.
 //!
@@ -69,6 +72,9 @@ pub struct Media {
     pub inode: Inode,
     /// quantos nomes (hardlinks) o dado tem no disco
     pub nlink: u64,
+    /// (temporada, primeiro episódio do arquivo); `None` para filme
+    #[serde(skip)]
+    pub slot: Option<(i64, i64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -89,6 +95,8 @@ pub struct Torrent {
 #[derive(Debug, Default)]
 pub struct Watching {
     pub paths: HashSet<PathBuf>,
+    /// vídeos que algum usuário do Jellyfin já viu até o fim
+    pub played: HashSet<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -112,6 +120,8 @@ pub struct Deletion {
     pub torrents: Vec<TorrentRef>,
     /// bytes que voltam a ficar livres por causa deste item
     pub frees: u64,
+    /// apagado pela regra de "já visto" (não só por ser antigo)
+    pub watched: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -133,10 +143,57 @@ pub struct Plan {
     pub short: bool,
 }
 
-pub fn plan(usage: Usage, mut library: Vec<Media>, torrents: &[Torrent], watching: &Watching, rules: Rules, now: DateTime<Utc>) -> Plan {
+pub fn plan(usage: Usage, library: Vec<Media>, torrents: &[Torrent], watching: &Watching, rules: Rules, now: DateTime<Utc>) -> Plan {
+    plan_with_room(usage, library, torrents, watching, rules, now, 0)
+}
+
+/// Quantos episódios, nas pontas da temporada, precisam estar vistos para ela
+/// contar como "vista": 1 até 4 episódios, 2 até 8, 3 daí em diante.
+fn required_edges(episodes: usize) -> usize {
+    match episodes {
+        0 => 0,
+        1..=4 => 1,
+        5..=8 => 2,
+        _ => 3,
+    }
+}
+
+/// Arquivos que contam como "já vistos até o fim": filme visto, ou todos os
+/// arquivos de uma temporada com 75 % vistos incluindo as duas pontas.
+fn watched_files(library: &[Media], played: &HashSet<PathBuf>) -> HashSet<PathBuf> {
+    let mut watched: HashSet<PathBuf> = HashSet::new();
+    let mut seasons: HashMap<(i64, i64), Vec<(i64, &Media)>> = HashMap::new();
+    for m in library {
+        match (&m.media, m.slot) {
+            (MediaRef::Movie { .. }, _) if played.contains(&m.path) => {
+                watched.insert(m.path.clone());
+            }
+            (MediaRef::Episode { series_id, .. }, Some((season, episode))) => {
+                seasons.entry((*series_id, season)).or_default().push((episode, m));
+            }
+            _ => {}
+        }
+    }
+    for mut files in seasons.into_values() {
+        files.sort_by_key(|(episode, _)| *episode);
+        let seen: Vec<bool> = files.iter().map(|(_, m)| played.contains(&m.path)).collect();
+        let edges = required_edges(files.len());
+        let ends_seen = seen[..edges].iter().chain(&seen[seen.len() - edges..]).all(|&v| v);
+        let enough = 4 * seen.iter().filter(|&&v| v).count() >= 3 * files.len();
+        if ends_seen && enough {
+            watched.extend(files.iter().map(|(_, m)| m.path.clone()));
+        }
+    }
+    watched
+}
+
+/// Como `plan`, mas libera `extra` bytes além da meta de `stop_percent` (e age
+/// mesmo abaixo de `start_percent`): é o pedido de espaço do vault-sync para
+/// um jogo novo.
+pub fn plan_with_room(usage: Usage, mut library: Vec<Media>, torrents: &[Torrent], watching: &Watching, rules: Rules, now: DateTime<Utc>, extra: u64) -> Plan {
     let used = usage.used_percent();
-    let target_avail = (usage.total as f64 * (1.0 - rules.stop_percent / 100.0)).ceil() as u64;
-    let need = if used > rules.start_percent { target_avail.saturating_sub(usage.avail) } else { 0 };
+    let target_avail = (usage.total as f64 * (1.0 - rules.stop_percent / 100.0)).ceil() as u64 + extra;
+    let need = if used > rules.start_percent || extra > 0 { target_avail.saturating_sub(usage.avail) } else { 0 };
 
     let mut out = Plan { used_percent: used, need, deletions: vec![], skipped: vec![], freed: 0, projected_percent: used, short: false };
     if need == 0 {
@@ -153,7 +210,8 @@ pub fn plan(usage: Usage, mut library: Vec<Media>, torrents: &[Torrent], watchin
     // séries/filmes com algo em andamento: protegidos por inteiro
     let protected: BTreeSet<Group> = library.iter().filter(|m| watching.paths.contains(&m.path)).map(|m| m.media.group()).collect();
 
-    library.sort_by_key(|m| m.added);
+    let watched = watched_files(&library, &watching.played);
+    library.sort_by_key(|m| (!watched.contains(&m.path), m.added));
     let mut removed_torrents: HashSet<usize> = HashSet::new();
     // nomes já apagados por inode (biblioteca + arquivos de torrent removidos)
     let mut gone: HashMap<Inode, u64> = HashMap::new();
@@ -203,6 +261,7 @@ pub fn plan(usage: Usage, mut library: Vec<Media>, torrents: &[Torrent], watchin
         out.freed += frees;
         out.deletions.push(Deletion {
             torrents: new_ts.iter().map(|&t| TorrentRef { hash: torrents[t].hash.clone(), name: torrents[t].name.clone() }).collect(),
+            watched: watched.contains(&m.path),
             media: m,
             frees,
         });
@@ -237,6 +296,7 @@ mod tests {
             added: days_ago(days),
             inode: (1, id as u64),
             nlink,
+            slot: None,
         }
     }
     fn episode(file: i64, series: i64, days: i64, size_gb: u64) -> Media {
@@ -248,6 +308,7 @@ mod tests {
             added: days_ago(days),
             inode: (1, 1000 + file as u64),
             nlink: 1,
+            slot: Some((1, file)),
         }
     }
     /// disco de 100 GB com `used` GB ocupados
@@ -267,7 +328,7 @@ mod tests {
         // 90% usado → precisa liberar 15 GB para chegar a 75%
         let lib = vec![movie(1, 10, 10, 1), movie(2, 300, 10, 1), movie(3, 100, 10, 1)];
         let p = plan(disk(90), lib, &[], &Watching::default(), rules(), now());
-        assert_eq!(p.need, 15 * GB);
+        assert!(p.need.abs_diff(15 * GB) <= 1, "{}", p.need); // ceil() do float pode somar 1 byte
         let order: Vec<_> = p.deletions.iter().map(|d| d.media.title.as_str()).collect();
         assert_eq!(order, ["filme 2", "filme 3"]); // 300 e 100 dias; o de 10 dias fica
         assert_eq!(p.freed, 20 * GB);
@@ -287,7 +348,7 @@ mod tests {
     fn protects_the_whole_series_being_watched() {
         // e1 (antigo) e e2 da série 7; alguém está no meio do e2 → a série inteira fica
         let lib = vec![episode(1, 7, 200, 10), episode(2, 7, 200, 10), movie(9, 50, 20, 1)];
-        let watching = Watching { paths: [PathBuf::from("/lib/s7/e2.mkv")].into() };
+        let watching = Watching { paths: [PathBuf::from("/lib/s7/e2.mkv")].into(), ..Default::default() };
         let p = plan(disk(90), lib, &[], &watching, rules(), now());
         let titles: Vec<_> = p.deletions.iter().map(|d| d.media.title.as_str()).collect();
         assert_eq!(titles, ["filme 9"]);
@@ -338,5 +399,73 @@ mod tests {
         let p = plan(disk(90), lib, &[t], &Watching::default(), rules(), now());
         assert!(p.deletions.is_empty());
         assert_eq!(p.skipped[0].reason, "outra cópia fora do controle do Anubis");
+    }
+
+    fn played(paths: &[&str]) -> Watching {
+        Watching { played: paths.iter().map(PathBuf::from).collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn watched_movie_goes_before_an_older_unwatched_one() {
+        // o filme 1 é o mais antigo, mas o 2 já foi visto: sai primeiro
+        let lib = vec![movie(1, 300, 10, 1), movie(2, 100, 10, 1)];
+        let p = plan(disk(90), lib, &[], &played(&["/lib/m2.mkv"]), rules(), now());
+        let order: Vec<_> = p.deletions.iter().map(|d| (d.media.title.as_str(), d.watched)).collect();
+        assert_eq!(order, [("filme 2", true), ("filme 1", false)]);
+    }
+
+    /// temporada de `n` episódios (série 4), de 200 dias atrás
+    fn season(n: i64) -> Vec<Media> {
+        (1..=n).map(|e| episode(e, 4, 200, 1)).collect()
+    }
+    fn seen(eps: &[i64]) -> Watching {
+        played(&eps.iter().map(|e| format!("/lib/s4/e{e}.mkv")).collect::<Vec<_>>().iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn season_with_75_percent_and_both_ends_seen_counts_as_watched() {
+        let lib: Vec<Media> = season(12).into_iter().chain([movie(9, 400, 1, 1)]).collect();
+        // 9 de 12 = 75 %, com e1-e3 e e10-e12 vistos
+        let w = seen(&[1, 2, 3, 4, 5, 10, 11, 12, 9]);
+        let p = plan(disk(90), lib, &[], &w, rules(), now());
+        // o filme (mais antigo, mas não visto) fica por último; a temporada inteira vem antes
+        assert!(p.deletions[..12].iter().all(|d| d.watched));
+        assert_eq!(p.deletions.last().map(|d| d.media.title.as_str()), Some("filme 9"));
+    }
+
+    #[test]
+    fn season_missing_an_edge_or_below_75_percent_falls_back_to_oldest_first() {
+        // 9 de 12 vistos, mas faltam e11 e e12 (ponta final) → não conta como vista
+        let w = seen(&[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        let p = plan(disk(99), season(12), &[], &w, rules(), now());
+        assert!(p.deletions.iter().all(|d| !d.watched));
+        // pontas vistas, mas só 6 de 12 (50 %)
+        let w = seen(&[1, 2, 3, 10, 11, 12]);
+        let p = plan(disk(99), season(12), &[], &w, rules(), now());
+        assert!(p.deletions.iter().all(|d| !d.watched));
+    }
+
+    #[test]
+    fn short_seasons_need_only_proportional_edges() {
+        assert_eq!([0, 1, 4, 5, 8, 9, 24].map(required_edges), [0, 1, 1, 2, 2, 3, 3]);
+        // 4 episódios, 3 vistos (75 %), pontas e1 e e4 vistas
+        let w = seen(&[1, 3, 4]);
+        let p = plan(disk(99), season(4), &[], &w, rules(), now());
+        assert!(p.deletions.iter().all(|d| d.watched));
+    }
+
+    #[test]
+    fn room_request_frees_extra_bytes_even_below_start_percent() {
+        // 50 % usado: sem pedido, nada a fazer
+        let r = Rules { start_percent: 85.0, stop_percent: 85.0, min_age: Duration::days(7) };
+        let lib = vec![movie(1, 90, 30, 1), movie(2, 80, 30, 1)];
+        let none = plan_with_room(disk(50), lib.clone(), &[], &Watching::default(), r, now(), 0);
+        assert_eq!(none.need, 0);
+        // 80 % usado (20 GB livres) + jogo de 20 GB: a meta é 15 GB livres depois do jogo,
+        // então precisa de 35 GB livres agora → liberar 15 GB; um filme de 30 GB basta
+        let p = plan_with_room(disk(80), lib, &[], &Watching::default(), r, now(), 20 * GB);
+        assert!(p.need.abs_diff(15 * GB) <= 1, "{}", p.need); // ceil() do float pode somar 1 byte
+        assert_eq!(p.deletions.len(), 1);
+        assert!(!p.short);
     }
 }

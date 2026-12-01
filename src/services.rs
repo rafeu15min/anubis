@@ -8,7 +8,10 @@ pub use reqwest::Method;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 fn http() -> Result<Client> {
     Ok(Client::builder().timeout(Duration::from_secs(30)).cookie_store(true).build()?)
@@ -352,11 +355,58 @@ pub struct Prowlarr {
     base: String,
     key: String,
     http: Client,
+    searches: Arc<Searches>,
+}
+
+/// Quanto tempo uma busca já feita (ou em andamento) é reaproveitada.
+const SEARCH_TTL: Duration = Duration::from_secs(300);
+
+type Found = std::result::Result<Arc<Vec<Value>>, String>;
+type Outcome = watch::Receiver<Option<Found>>;
+
+struct Flight {
+    at: Instant,
+    rx: Outcome,
+}
+
+/// Buscas no Prowlarr por endereço: quem pede a mesma busca de novo (outro
+/// clique, nova tentativa depois de a conexão cair) espera ou reaproveita a
+/// resposta em vez de repetir as consultas a todos os indexadores.
+#[derive(Default)]
+struct Searches(std::sync::Mutex<HashMap<String, Flight>>);
+
+impl Searches {
+    /// A busca `url`: a que existe e não venceu, ou uma nova (então devolve
+    /// também o emissor, e quem o recebe é quem a faz).
+    fn join(&self, url: &str) -> (Outcome, Option<watch::Sender<Option<Found>>>) {
+        let mut map = self.0.lock().unwrap();
+        map.retain(|_, f| f.at.elapsed() < SEARCH_TTL);
+        if let Some(f) = map.get(url) {
+            return (f.rx.clone(), None);
+        }
+        let (tx, rx) = watch::channel(None);
+        map.insert(url.to_owned(), Flight { at: Instant::now(), rx: rx.clone() });
+        (rx, Some(tx))
+    }
+
+    fn drop_one(&self, url: &str) {
+        self.0.lock().unwrap().remove(url);
+    }
+
+    fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
 }
 
 impl Prowlarr {
     pub fn new(base: &str, key: &str) -> Result<Self> {
-        Ok(Self { base: base.trim_end_matches('/').into(), key: key.trim().into(), http: http()? })
+        Ok(Self { base: base.trim_end_matches('/').into(), key: key.trim().into(), http: http()?, searches: Arc::default() })
+    }
+
+    /// Esquece as buscas guardadas (um indexador voltou ou caiu: o que elas
+    /// trazem já não vale).
+    pub fn forget_searches(&self) {
+        self.searches.clear();
     }
 
     /// Busca por texto nas categorias (o Prowlarr consulta os indexadores ao
@@ -373,7 +423,31 @@ impl Prowlarr {
         let cats: String = categories.iter().map(|c| format!("&categories={c}")).collect();
         let ids: String = indexers.iter().map(|i| format!("&indexerIds={i}")).collect();
         let url = format!("{}/api/v1/search?query={}&type=search&limit={limit}{cats}{ids}", self.base, url_encode(query));
-        send(counted(self.http.get(url).header("X-Api-Key", &self.key).timeout(Duration::from_secs(90))), "Prowlarr busca").await
+        let (mut rx, starter) = self.searches.join(&url);
+        if let Some(tx) = starter {
+            self.spawn_search(url, tx);
+        }
+        let done = rx.wait_for(Option::is_some).await.context("Prowlarr busca: interrompida")?;
+        match done.as_ref() {
+            Some(Ok(found)) => Ok(found.as_ref().clone()),
+            Some(Err(e)) => bail!("{e}"),
+            None => bail!("Prowlarr busca: sem resultado"),
+        }
+    }
+
+    /// Faz a busca numa tarefa própria: quem pediu pode desistir (a conexão
+    /// do celular cai) sem derrubar a busca, que fica para o próximo pedido.
+    /// Falha não é guardada: o próximo pedido tenta de novo.
+    fn spawn_search(&self, url: String, tx: watch::Sender<Option<Found>>) {
+        let (http, key, searches) = (self.http.clone(), self.key.clone(), self.searches.clone());
+        tokio::spawn(async move {
+            let req = http.get(&url).header("X-Api-Key", &key).timeout(Duration::from_secs(90));
+            let found = send::<Vec<Value>>(counted(req), "Prowlarr busca").await.map(Arc::new).map_err(|e| format!("{e:#}"));
+            if found.is_err() {
+                searches.drop_one(&url);
+            }
+            tx.send_replace(Some(found));
+        });
     }
 
     pub async fn get_json(&self, path: &str) -> Result<Value> {
@@ -833,9 +907,23 @@ impl Jellyfin {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_query_limit, without_keys};
+    use super::{Searches, is_query_limit, without_keys};
 
     /// As duas mensagens de 429 da porta Torznab do Prowlarr (v2.6.5).
+    /// A segunda busca igual espera a primeira; depois de esquecer, começa outra.
+    #[test]
+    fn same_search_is_shared_until_forgotten() {
+        let s = Searches::default();
+        let (_rx, first) = s.join("a");
+        assert!(first.is_some());
+        assert!(s.join("a").1.is_none());
+        assert!(s.join("b").1.is_some());
+        s.drop_one("a");
+        assert!(s.join("a").1.is_some());
+        s.clear();
+        assert!(s.join("b").1.is_some());
+    }
+
     #[test]
     fn query_limit_is_not_a_failure_penalty() {
         assert!(is_query_limit(r#"<error code="429" description="User configurable Indexer Query Limit of 1 in last 1 hour(s) reached." />"#));

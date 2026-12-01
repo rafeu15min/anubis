@@ -201,6 +201,10 @@ impl Orchestrator {
     /// o tempo e os deixavam de castigo. Os nomes em `skip` não são testados, e
     /// o que falhou no Prowlarr não é testado de novo no Radarr/Sonarr.
     pub async fn retest_indexers(self: &Arc<Self>, skip: &HashSet<String>) -> Vec<String> {
+        // as buscas guardadas foram feitas com a lista antiga de indexadores
+        if let Some(p) = &self.prowlarr {
+            p.forget_searches();
+        }
         let down = self.refresh_indexers().await;
         if down.is_empty() {
             return down;

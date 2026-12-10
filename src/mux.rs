@@ -16,6 +16,8 @@
 //!    depois) e entrega ao Radarr/Sonarr pelo import manual, com o idioma
 //!    marcado; no lugar do arquivo da biblioteca, quando é ele o vídeo (e o
 //!    torrent que o semeava sai, se não semeia mais nada da biblioteca).
+//!    Vídeo sem legenda em português e dublagem com uma: ela entra junto,
+//!    com os tempos acertados pelo mesmo atraso e velocidade do áudio.
 //! 5. Apaga os downloads.
 
 use crate::orchestrator::Orchestrator;
@@ -266,32 +268,86 @@ pub(crate) struct Track {
     pub(crate) channels: u32,
 }
 
+/// Faixa de legenda (posição entre as legendas do arquivo, 0:s:N).
+#[derive(Debug, Clone)]
+pub(crate) struct SubTrack {
+    pub(crate) n: usize,
+    lang: String,
+    title: String,
+    codec: String,
+    /// só as falas em outro idioma (incompleta)
+    forced: bool,
+    /// para surdos (com descrição de sons)
+    sdh: bool,
+}
+
+impl SubTrack {
+    fn portuguese(&self) -> bool {
+        portuguese_tag(&self.lang, &self.title)
+    }
+    fn brazilian(&self) -> bool {
+        let t = self.title.to_lowercase();
+        ["pob", "ptb", "pt-br"].contains(&self.lang.as_str()) || ["brazil", "brasil", "pt-br", "(br)"].iter().any(|k| t.contains(k))
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Probed {
     pub(crate) duration: f64,
     pub(crate) tracks: Vec<Track>,
+    pub(crate) subs: Vec<SubTrack>,
+}
+
+/// As faixas de um tipo ("audio", "subtitle"), numeradas como o ffmpeg (0:a:N, 0:s:N).
+fn streams_of<'a>(v: &'a Value, kind: &'a str) -> impl Iterator<Item = (usize, &'a Value)> + 'a {
+    v["streams"].as_array().into_iter().flatten().filter(move |s| s["codec_type"] == kind).enumerate()
+}
+
+fn tag(s: &Value, key: &str) -> String {
+    s["tags"][key].as_str().unwrap_or_default().to_owned()
+}
+
+fn sub_track(n: usize, s: &Value) -> SubTrack {
+    let title = tag(s, "title");
+    let t = title.to_lowercase();
+    SubTrack {
+        n,
+        lang: tag(s, "language").to_lowercase(),
+        codec: s["codec_name"].as_str().unwrap_or_default().to_owned(),
+        forced: s["disposition"]["forced"] == 1 || t.contains("forced") || t.contains("forçad"),
+        sdh: s["disposition"]["hearing_impaired"] == 1 || t.contains("sdh"),
+        title,
+    }
 }
 
 fn probed(v: &Value) -> Probed {
-    let tracks = v["streams"]
-        .as_array()
-        .map(|a| a.iter().filter(|s| s["codec_type"] == "audio").collect::<Vec<_>>())
-        .unwrap_or_default()
-        .into_iter()
-        .enumerate()
-        .map(|(n, s)| Track {
-            n,
-            lang: s["tags"]["language"].as_str().unwrap_or_default().to_lowercase(),
-            title: s["tags"]["title"].as_str().unwrap_or_default().to_owned(),
-            channels: s["channels"].as_u64().unwrap_or(2) as u32,
-        })
+    let tracks = streams_of(v, "audio")
+        .map(|(n, s)| Track { n, lang: tag(s, "language").to_lowercase(), title: tag(s, "title"), channels: s["channels"].as_u64().unwrap_or(2) as u32 })
         .collect();
-    Probed { duration: v["format"]["duration"].as_str().and_then(|d| d.parse().ok()).unwrap_or(0.0), tracks }
+    let subs = streams_of(v, "subtitle").map(|(n, s)| sub_track(n, s)).collect();
+    Probed { duration: v["format"]["duration"].as_str().and_then(|d| d.parse().ok()).unwrap_or(0.0), tracks, subs }
+}
+
+/// Português pela tag de idioma ou pelo título da faixa.
+fn portuguese_tag(lang: &str, title: &str) -> bool {
+    let title = title.to_lowercase();
+    ["por", "pt", "pob", "ptb", "pt-br"].contains(&lang) || ["portug", "brasil", "brazil", "dublad"].iter().any(|k| title.contains(k))
 }
 
 pub(crate) fn is_portuguese(t: &Track) -> bool {
-    let title = t.title.to_lowercase();
-    ["por", "pt", "pob", "ptb", "pt-br"].contains(&t.lang.as_str()) || ["portug", "brasil", "brazil", "dublad"].iter().any(|k| title.contains(k))
+    portuguese_tag(&t.lang, &t.title)
+}
+
+/// A legenda em português da dublagem que entra no arquivo final — só se o
+/// vídeo não tem nenhuma em português. Só as de texto (as de imagem,
+/// PGS/VobSub, não têm como reescrever os tempos); a completa e normal
+/// primeiro, a SDH depois e a forçada (incompleta) por último; no mesmo tipo,
+/// a PT-BR antes da PT-PT.
+pub(crate) fn dub_subtitle<'a>(video: &[SubTrack], dub: &'a [SubTrack]) -> Option<&'a SubTrack> {
+    if video.iter().any(SubTrack::portuguese) {
+        return None;
+    }
+    dub.iter().filter(|s| s.portuguese() && crate::subs::TEXT_CODECS.contains(&s.codec.as_str())).min_by_key(|s| (s.forced, s.sdh, !s.brazilian(), s.n))
 }
 
 /// (faixa PT-BR da dublagem, faixa da dublagem comparada, faixa do vídeo comparada).
@@ -451,43 +507,30 @@ impl Orchestrator {
     /// Junta o vídeo com a dublagem (primeira faixa, a padrão) e os áudios e
     /// legendas originais. A dublagem é recodificada (AAC): cortar o atraso e
     /// ajustar a velocidade com precisão pede filtro, e copiar um áudio
-    /// "cortado" dependeria de onde caem os pacotes.
-    pub(crate) async fn join(&self, label: &str, video: &Path, dub: &Path, pt: &Track, sync: &SyncReport) -> Result<PathBuf> {
+    /// "cortado" dependeria de onde caem os pacotes. Sem legenda em português
+    /// no vídeo, a da dublagem entra junto, com os tempos acertados pelo mesmo
+    /// atraso e velocidade (`dub_subtitle`, `retimed_subtitle`); se ela falhar,
+    /// junta sem.
+    pub(crate) async fn join(&self, label: &str, video: (&Path, &Probed), dub: (&Path, &Probed), pt: &Track, sync: &SyncReport) -> Result<PathBuf> {
+        let ((video, v), (dub, d)) = (video, dub);
         let stream_cfg = self.cfg.stream.as_ref().context("configure [stream]")?;
         let name = format!("{} (brazilian)", folder_name(video.file_stem().and_then(|s| s.to_str()).unwrap_or("filme")));
         let dir = stream_cfg.download_dir.join(&name);
         std::fs::create_dir_all(&dir).with_context(|| format!("criando {}", dir.display()))?;
         let out = dir.join(format!("{name}.mkv"));
 
-        let mut chain = if sync.offset >= 0.0 {
-            format!("atrim=start={:.3},asetpts=PTS-STARTPTS", sync.offset)
-        } else {
-            format!("adelay=delays={}:all=1", (-sync.offset * 1000.0).round())
+        let sub = match dub_subtitle(&v.subs, &d.subs) {
+            Some(s) => self.retimed_subtitle(dub, s, sync, &dir).await.inspect_err(|e| warn!("{label}: legenda PT da dublagem ficou de fora: {e:#}")).ok(),
+            None => None,
         };
-        if (sync.speed - 1.0).abs() > 1e-9 {
-            // atempo = velocidade de reprodução (duração ÷ speed); mantém o tom
-            chain.push_str(&format!(",atempo={:.9}", sync.speed));
-        }
-        // layout padrão: sem ele (dublagem com layout "unknown") o AAC grava os
-        // canais num PCE, que os navegadores recusam ("não tocou no navegador")
-        let (layout, channels) = aac_layout(pt.channels);
-        chain.push_str(&format!(",aformat=channel_layouts={layout}"));
-        let mp4 = video.extension().and_then(|e| e.to_str()).is_some_and(|e| ["mp4", "m4v", "mov"].contains(&e.to_lowercase().as_str()));
-        // legendas numa terceira leitura do vídeo: vindas da mesma do vídeo, as
-        // esparsas (minutos sem pacote) fazem o ffmpeg ler o vídeo adiante da
-        // dublagem, e ela acaba gravada longe da cena (Loki S02E05: os últimos
-        // 10 min no fim do arquivo; o player, que pula até a cena, quebra)
-        let mut args: Vec<String> = vec!["-nostdin".into(), "-y".into(), "-loglevel".into(), "error".into(), "-i".into(), self.tool_path(video)?, "-i".into(), self.tool_path(dub)?, "-i".into(), self.tool_path(video)?];
-        args.extend(["-filter_complex".into(), format!("[1:a:{}]{chain}[dub]", pt.n)]);
-        args.extend(["-map", "0:v:0", "-map", "[dub]", "-map", "0:a", "-map", "2:s?", "-map", "2:t?", "-map_metadata", "0", "-map_chapters", "0"].map(String::from));
-        // tudo copiado, menos a dublagem; legendas de MP4 (mov_text) não entram em MKV
-        args.extend(["-c", "copy", "-c:a:0", "aac"].map(String::from));
-        args.extend(["-b:a:0".into(), format!("{}k", (channels * 64).max(128))]);
-        if mp4 {
-            args.extend(["-c:s", "srt"].map(String::from));
-        }
-        args.extend(["-metadata:s:a:0", "language=por", "-metadata:s:a:0", "title=Português (BR)", "-disposition:a", "0", "-disposition:a:0", "default"].map(String::from));
-        args.push(self.tool_path(&out)?);
+        let files = JoinFiles {
+            video: self.tool_path(video)?,
+            dub: self.tool_path(dub)?,
+            sub: sub.as_deref().map(|f| self.tool_path(f)).transpose()?,
+            out: self.tool_path(&out)?,
+            mp4: video.extension().and_then(|e| e.to_str()).is_some_and(|e| ["mp4", "m4v", "mov"].contains(&e.to_lowercase().as_str())),
+        };
+        let args = join_args(&files, pt, sync, v.subs.len());
 
         let t = self.streamer()?.transcode.ffmpeg.clone();
         let res = self.media_tool(&t, Some(&format!("anubis-juntar-{label}"))).await?.args(&args).kill_on_drop(true).output().await?;
@@ -495,8 +538,107 @@ impl Orchestrator {
             let _ = std::fs::remove_dir_all(&dir);
             bail!("ffmpeg: {}", String::from_utf8_lossy(&res.stderr).trim());
         }
+        if let Some(f) = sub {
+            let _ = std::fs::remove_file(f);
+            info!("{label}: legenda PT da dublagem embutida junto");
+        }
         Ok(out)
     }
+
+    /// A legenda `sub` da dublagem em WebVTT, com os tempos já no referencial
+    /// do vídeo: t_vídeo = (t_dublagem − offset) ÷ speed, o mesmo corte e
+    /// velocidade que o filtro do `join` aplica ao áudio. Gravada em `dir`
+    /// (a pasta do arquivo juntado, que o ffmpeg do container enxerga).
+    async fn retimed_subtitle(&self, dub: &Path, sub: &SubTrack, sync: &SyncReport, dir: &Path) -> Result<PathBuf> {
+        let t = self.streamer()?.transcode.ffmpeg.clone();
+        let args = subtitle_args(&self.tool_path(dub)?, sub.n);
+        let out = tokio::time::timeout(Duration::from_secs(300), self.media_tool(&t, None).await?.args(&args).kill_on_drop(true).output())
+            .await
+            .context("a leitura da legenda demorou demais")??;
+        if !out.status.success() {
+            bail!("ffmpeg (legenda): {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        let vtt = crate::subs::retime_vtt(&String::from_utf8_lossy(&out.stdout), sync.offset, sync.speed);
+        if !vtt.contains("-->") {
+            bail!("nenhuma fala sobrou depois de acertar os tempos");
+        }
+        let file = dir.join("legenda-pt.vtt");
+        std::fs::write(&file, vtt).with_context(|| format!("gravando {}", file.display()))?;
+        Ok(file)
+    }
+}
+
+/// Caminhos (como o ffmpeg os vê) de uma junção.
+struct JoinFiles {
+    video: String,
+    dub: String,
+    /// legenda PT da dublagem, já com os tempos do vídeo
+    sub: Option<String>,
+    out: String,
+    mp4: bool,
+}
+
+/// Filtro da dublagem: corta o atraso (ou acrescenta silêncio), acerta a
+/// velocidade e fixa o layout de canais.
+fn dub_chain(pt: &Track, sync: &SyncReport) -> String {
+    let mut chain = if sync.offset >= 0.0 {
+        format!("atrim=start={:.3},asetpts=PTS-STARTPTS", sync.offset)
+    } else {
+        format!("adelay=delays={}:all=1", (-sync.offset * 1000.0).round())
+    };
+    if (sync.speed - 1.0).abs() > 1e-9 {
+        // atempo = velocidade de reprodução (duração ÷ speed); mantém o tom
+        chain.push_str(&format!(",atempo={:.9}", sync.speed));
+    }
+    // layout padrão: sem ele (dublagem com layout "unknown") o AAC grava os
+    // canais num PCE, que os navegadores recusam ("não tocou no navegador")
+    chain.push_str(&format!(",aformat=channel_layouts={}", aac_layout(pt.channels).0));
+    chain
+}
+
+/// Argumentos do ffmpeg para extrair a legenda `n` em WebVTT na saída padrão.
+fn subtitle_args(input: &str, n: usize) -> Vec<String> {
+    ["-nostdin", "-loglevel", "error", "-i", input, "-map", &format!("0:s:{n}"), "-f", "webvtt", "pipe:1"].map(String::from).to_vec()
+}
+
+/// Metadados da legenda PT acrescentada (a `k`-ésima legenda da saída, depois
+/// das do vídeo): em SRT, idioma e título, sem ser a padrão — o áudio padrão
+/// já é a dublagem.
+fn added_sub_args(k: usize) -> Vec<String> {
+    let s = format!("s:s:{k}");
+    vec![format!("-c:s:{k}"), "srt".into(), format!("-metadata:{s}"), "language=por".into(), format!("-metadata:{s}"), "title=Português (BR)".into(), format!("-disposition:s:{k}"), "0".into()]
+}
+
+/// A linha do ffmpeg do `join`. `video_subs`: quantas legendas o vídeo tem
+/// (a da dublagem entra depois delas).
+fn join_args(f: &JoinFiles, pt: &Track, sync: &SyncReport, video_subs: usize) -> Vec<String> {
+    let (_, channels) = aac_layout(pt.channels);
+    // legendas numa terceira leitura do vídeo: vindas da mesma do vídeo, as
+    // esparsas (minutos sem pacote) fazem o ffmpeg ler o vídeo adiante da
+    // dublagem, e ela acaba gravada longe da cena (Loki S02E05: os últimos
+    // 10 min no fim do arquivo; o player, que pula até a cena, quebra)
+    let mut args: Vec<String> = ["-nostdin", "-y", "-loglevel", "error"].map(String::from).to_vec();
+    for input in [&f.video, &f.dub, &f.video].into_iter().chain(f.sub.as_ref()) {
+        args.extend(["-i".into(), input.clone()]);
+    }
+    args.extend(["-filter_complex".into(), format!("[1:a:{}]{}[dub]", pt.n, dub_chain(pt, sync))]);
+    args.extend(["-map", "0:v:0", "-map", "[dub]", "-map", "0:a", "-map", "2:s?"].map(String::from));
+    if f.sub.is_some() {
+        args.extend(["-map", "3:0"].map(String::from));
+    }
+    args.extend(["-map", "2:t?", "-map_metadata", "0", "-map_chapters", "0"].map(String::from));
+    // tudo copiado, menos a dublagem; legendas de MP4 (mov_text) não entram em MKV
+    args.extend(["-c", "copy", "-c:a:0", "aac"].map(String::from));
+    args.extend(["-b:a:0".into(), format!("{}k", (channels * 64).max(128))]);
+    if f.mp4 {
+        args.extend(["-c:s", "srt"].map(String::from));
+    }
+    if f.sub.is_some() {
+        args.extend(added_sub_args(video_subs));
+    }
+    args.extend(["-metadata:s:a:0", "language=por", "-metadata:s:a:0", "title=Português (BR)", "-disposition:a", "0", "-disposition:a:0", "default"].map(String::from));
+    args.push(f.out.clone());
+    args
 }
 
 // ------------------------------------------------------------ pedido
@@ -685,7 +827,7 @@ impl Orchestrator {
 
         job.set(Step::Joining, None);
         let pt = d.tracks.iter().find(|t| t.n == pt).cloned().context("faixa da dublagem sumiu")?;
-        let out = self.join(&info.target.label(), video, dub, &pt, &sync).await?;
+        let out = self.join(&info.target.label(), (video, &v), (dub, &d), &pt, &sync).await?;
         // faixa PT-BR já sincronizada: guarda pra reaproveitar se o vídeo
         // trocar de novo depois (upgrade de qualidade do Sonarr/Radarr),
         // sem precisar buscar e baixar dublagem de novo nos indexadores
@@ -875,7 +1017,7 @@ mod tests {
 
         let track = d.tracks.iter().find(|t| t.n == pt).unwrap().clone();
         let t0 = std::time::Instant::now();
-        let out = orch.join("teste", &video, &dub, &track, &sync).await.unwrap();
+        let out = orch.join("teste", (&video, &v), (&dub, &d), &track, &sync).await.unwrap();
         eprintln!("juntado em {:.0} s: {}", t0.elapsed().as_secs_f64(), out.display());
         // a dublagem juntada contra a faixa PT-BR original do vídeo (mesmo som): atraso zero
         let o = orch.probe_file(&out).await.unwrap();
@@ -943,6 +1085,100 @@ mod tests {
         // 7.1 desce para 5.1; 4.0 sobe (o AAC de 4 canais também iria num PCE)
         assert_eq!(aac_layout(8), ("5.1", 6));
         assert_eq!(aac_layout(4), ("5.1", 6));
+    }
+
+    fn sub(n: usize, lang: &str, title: &str, codec: &str, forced: bool, sdh: bool) -> SubTrack {
+        SubTrack { n, lang: lang.into(), title: title.into(), codec: codec.into(), forced, sdh }
+    }
+
+    #[test]
+    fn picks_the_full_brazilian_text_subtitle_of_the_dub() {
+        let video = [sub(0, "eng", "", "subrip", false, false)];
+        let dub = [
+            sub(0, "por", "", "hdmv_pgs_subtitle", false, false),
+            sub(1, "por", "Forced", "subrip", true, false),
+            sub(2, "por", "Portuguese (Brazil) [SDH]", "subrip", false, true),
+            sub(3, "por", "Portuguese (Portugal)", "ass", false, false),
+            sub(4, "por", "Brazil", "ass", false, false),
+            sub(5, "eng", "", "subrip", false, false),
+        ];
+        // a completa em PT-BR; imagem (PGS) nunca
+        assert_eq!(dub_subtitle(&video, &dub).map(|s| s.n), Some(4));
+        // sem a PT-BR completa: a PT-PT completa antes da SDH
+        assert_eq!(dub_subtitle(&video, &dub[..4]).map(|s| s.n), Some(3));
+        assert_eq!(dub_subtitle(&video, &dub[..3]).map(|s| s.n), Some(2));
+        // só a forçada: entra (melhor que nada)
+        assert_eq!(dub_subtitle(&video, &dub[..2]).map(|s| s.n), Some(1));
+        assert!(dub_subtitle(&video, &dub[..1]).is_none());
+        // o vídeo já tem português (mesmo de imagem): nada muda
+        assert!(dub_subtitle(&[sub(0, "por", "", "hdmv_pgs_subtitle", false, false)], &dub).is_none());
+        assert!(dub_subtitle(&[sub(0, "und", "Português", "subrip", false, false)], &dub).is_none());
+    }
+
+    #[test]
+    fn join_args_add_the_dub_subtitle_after_the_video_ones() {
+        let pt = Track { n: 1, lang: "por".into(), title: String::new(), channels: 2 };
+        let sync = SyncReport { offset: 2.0, speed: 1.0, points: vec![] };
+        let files = |sub: Option<&str>| JoinFiles { video: "v.mkv".into(), dub: "d.mkv".into(), sub: sub.map(String::from), out: "o.mkv".into(), mp4: false };
+        let with = join_args(&files(Some("pt.vtt")), &pt, &sync, 2).join(" ");
+        assert!(with.contains("-i v.mkv -i d.mkv -i v.mkv -i pt.vtt -filter_complex [1:a:1]atrim=start=2.000,asetpts=PTS-STARTPTS,aformat=channel_layouts=stereo[dub]"));
+        assert!(with.contains("-map 2:s? -map 3:0 -map 2:t?"));
+        assert!(with.contains("-c:s:2 srt -metadata:s:s:2 language=por -metadata:s:s:2 title=Português (BR) -disposition:s:2 0"));
+        let without = join_args(&files(None), &pt, &sync, 2).join(" ");
+        assert!(!without.contains("3:0") && !without.contains("pt.vtt") && !without.contains("s:s:"));
+    }
+
+    fn run(bin: &str, args: &[String]) -> Vec<u8> {
+        let o = std::process::Command::new(bin).args(args).output().unwrap();
+        assert!(o.status.success(), "{bin}: {}", String::from_utf8_lossy(&o.stderr));
+        o.stdout
+    }
+
+    fn probe_local(file: &str) -> Probed {
+        let out = run("ffprobe", &["-v", "error", "-print_format", "json", "-show_format", "-show_streams", file].map(String::from));
+        probed(&serde_json::from_slice(&out).unwrap())
+    }
+
+    // Com o ffmpeg do PC (sem container): um vídeo sem legenda e uma
+    // "dublagem" com o áudio 2 s atrasado e uma legenda PT (fala em 12 s na
+    // dublagem = 10 s no vídeo); a mesma extração, ajuste e linha do `join`.
+    // cargo test --no-run; depois: binário --ignored joins_dub_subtitle_with_local_ffmpeg
+    #[test]
+    #[ignore]
+    fn joins_dub_subtitle_with_local_ffmpeg() {
+        let dir = std::env::temp_dir().join("anubis-teste-legenda");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        std::fs::write(dir.join("pt.srt"), "1\n00:00:01,000 --> 00:00:01,500\nantes do vídeo\n\n2\n00:00:12,000 --> 00:00:14,000\nOlá, mundo\n").unwrap();
+        let base = ["-nostdin", "-y", "-loglevel", "error"];
+        let video = ["-f", "lavfi", "-i", "testsrc=duration=30:size=320x240:rate=25", "-f", "lavfi", "-i", "sine=frequency=440:duration=30"];
+        let (vf, df, srt) = (p("video.mkv"), p("dub.mkv"), p("pt.srt"));
+        let video_out = ["-c:v", "mpeg4", "-c:a", "aac", "-metadata:s:a:0", "language=eng", vf.as_str()];
+        run("ffmpeg", &base.iter().chain(&video).chain(&video_out).map(|s| s.to_string()).collect::<Vec<_>>());
+        let dub = ["-f", "lavfi", "-i", "sine=frequency=660:duration=30", "-i", srt.as_str(), "-map", "0", "-map", "1", "-af", "adelay=2000:all=1"];
+        let dub_out = ["-c:a", "aac", "-c:s", "srt", "-metadata:s:a:0", "language=por", "-metadata:s:s:0", "language=por", df.as_str()];
+        run("ffmpeg", &base.iter().chain(&dub).chain(&dub_out).map(|s| s.to_string()).collect::<Vec<_>>());
+
+        let (v, d) = (probe_local(&p("video.mkv")), probe_local(&p("dub.mkv")));
+        let s = dub_subtitle(&v.subs, &d.subs).expect("legenda PT da dublagem");
+        let sync = SyncReport { offset: 2.0, speed: 1.0, points: vec![] };
+        let vtt = crate::subs::retime_vtt(&String::from_utf8_lossy(&run("ffmpeg", &subtitle_args(&p("dub.mkv"), s.n))), sync.offset, sync.speed);
+        std::fs::write(dir.join("legenda-pt.vtt"), &vtt).unwrap();
+        let files = JoinFiles { video: p("video.mkv"), dub: p("dub.mkv"), sub: Some(p("legenda-pt.vtt")), out: p("out.mkv"), mp4: false };
+        let args = join_args(&files, &d.tracks[0], &sync, v.subs.len());
+        eprintln!("ffmpeg {}", args.join(" "));
+        run("ffmpeg", &args);
+
+        let o = probe_local(&p("out.mkv"));
+        eprintln!("legendas do resultado: {:?}", o.subs);
+        assert_eq!((o.tracks.len(), o.subs.len()), (2, 1));
+        assert_eq!((o.subs[0].lang.as_str(), o.subs[0].title.as_str(), o.subs[0].codec.as_str()), ("por", "Português (BR)", "subrip"));
+        // o ffmpeg omite a hora zerada; reescrever sem mudar os tempos normaliza
+        let got = crate::subs::retime_vtt(&String::from_utf8_lossy(&run("ffmpeg", &subtitle_args(&p("out.mkv"), 0))), 0.0, 1.0);
+        eprintln!("{got}");
+        assert!(got.contains("00:00:10.000 --> 00:00:12.000\nOlá, mundo"));
+        assert!(!got.contains("antes do vídeo"));
     }
 
     #[test]

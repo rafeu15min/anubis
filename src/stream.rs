@@ -1831,7 +1831,7 @@ impl Orchestrator {
         let sync = self.check_sync(&job.info.host_file, &v, vtrack, &dub.file, &d, dtrack).await?;
         let pt_track = d.tracks.iter().find(|t| t.n == pt).cloned().context("faixa da dublagem sumiu")?;
         let target = self.mux_target(&job.info).await?;
-        let out = self.join(&target.label(), &job.info.host_file, &dub.file, &pt_track, &sync).await?;
+        let out = self.join(&target.label(), (&job.info.host_file, &v), (&dub.file, &d), &pt_track, &sync).await?;
         self.cache_dub(dub_key, &out, &pt_track, &dub.title).await;
         let old_file_id = job.info.replaces.as_ref().map(|r| r.file_id);
         let imported = match target {

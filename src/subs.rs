@@ -138,41 +138,47 @@ pub fn shift_vtt(vtt: &str, shift: f64) -> String {
     if shift <= 0.0 {
         return vtt.to_owned();
     }
+    retime_vtt(vtt, shift, 1.0)
+}
+
+/// Reescreve os tempos das falas: t' = (t − `offset`) ÷ `speed` — o que o
+/// filtro do `join` (`mux.rs`) faz com o áudio da dublagem (corta `offset`
+/// segundos, ou acrescenta silêncio se negativo, e toca `speed` vezes mais
+/// rápido). Falas que acabam antes do zero saem; blocos que não são falas
+/// (cabeçalho, NOTE, STYLE) ficam, menos os que vêm colados a uma fala
+/// descartada.
+pub fn retime_vtt(vtt: &str, offset: f64, speed: f64) -> String {
     let mut out = String::new();
     let mut skipping = false;
     for block in vtt.replace("\r\n", "\n").split("\n\n") {
-        let mut lines = block.lines();
-        let Some(pos) = block.lines().position(|l| l.contains("-->")) else {
-            if !skipping || block.starts_with("WEBVTT") {
-                out.push_str(block);
-                out.push_str("\n\n");
-            }
-            continue;
+        let cue = retime_cue(block, offset, speed);
+        if let Some(kept) = &cue {
+            skipping = kept.is_none();
+        }
+        let text = match cue {
+            Some(kept) => kept,
+            None => (!skipping || block.starts_with("WEBVTT")).then(|| format!("{block}\n\n")),
         };
-        let head: Vec<&str> = lines.by_ref().take(pos).collect();
-        let timing = lines.next().unwrap_or_default();
-        let rest: Vec<&str> = lines.collect();
-        let mut it = timing.splitn(2, "-->");
-        let (a, b_and_settings) = (it.next().unwrap_or_default(), it.next().unwrap_or_default());
-        let mut bs = b_and_settings.trim().splitn(2, ' ');
-        let (b, settings) = (bs.next().unwrap_or_default(), bs.next().unwrap_or_default());
-        let (Some(a), Some(b)) = (parse_ts(a), parse_ts(b)) else { continue };
-        skipping = b - shift <= 0.0;
-        if skipping {
-            continue;
-        }
-        for h in head {
-            out.push_str(h);
-            out.push('\n');
-        }
-        out.push_str(&format!("{} --> {}{}{}\n", fmt_ts(a - shift), fmt_ts(b - shift), if settings.is_empty() { "" } else { " " }, settings));
-        for l in rest {
-            out.push_str(l);
-            out.push('\n');
-        }
-        out.push('\n');
+        out.extend(text);
     }
     out
+}
+
+/// Uma fala com os tempos reescritos. `None`: o bloco não é fala;
+/// `Some(None)`: fala descartada (acabou antes do zero ou tempo ilegível).
+fn retime_cue(block: &str, offset: f64, speed: f64) -> Option<Option<String>> {
+    let lines: Vec<&str> = block.lines().collect();
+    let pos = lines.iter().position(|l| l.contains("-->"))?;
+    let (a, rest) = lines[pos].split_once("-->")?;
+    let (b, settings) = rest.trim().split_once(' ').unwrap_or((rest.trim(), ""));
+    let (Some(a), Some(b)) = (parse_ts(a), parse_ts(b)) else { return Some(None) };
+    let (a, b) = ((a - offset) / speed, (b - offset) / speed);
+    if b <= 0.0 {
+        return Some(None);
+    }
+    let timing = format!("{} --> {}{}{}", fmt_ts(a), fmt_ts(b), if settings.is_empty() { "" } else { " " }, settings);
+    let body = lines[..pos].iter().copied().chain([timing.as_str()]).chain(lines[pos + 1..].iter().copied());
+    Some(Some(body.map(|l| format!("{l}\n")).collect::<String>() + "\n"))
 }
 
 #[cfg(test)]
@@ -192,6 +198,26 @@ mod tests {
         assert!(!s.contains("antes"));
         assert!(s.contains("00:00:05.000 --> 00:00:07.500 line:90%\ndepois"));
         assert!(s.starts_with("WEBVTT"));
+    }
+
+    #[test]
+    fn retimes_like_the_dub_filter() {
+        let vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:01.800\ncedo\n\n00:00:12.000 --> 00:00:14.000\nOlá\n";
+        // dublagem 2 s atrasada (atrim corta 2 s): 12 s na dublagem = 10 s no vídeo
+        let s = retime_vtt(vtt, 2.0, 1.0);
+        assert!(!s.contains("cedo"));
+        assert!(s.contains("00:00:10.000 --> 00:00:12.000\nOlá"));
+        // dublagem adiantada (adelay acrescenta 1,5 s): tudo vem depois
+        let s = retime_vtt(vtt, -1.5, 1.0);
+        assert!(s.contains("00:00:02.500 --> 00:00:03.300\ncedo"));
+        assert!(s.contains("00:00:13.500 --> 00:00:15.500\nOlá"));
+        // 25 → 23,976 quadros/s (speed < 1): (12 − 2) ÷ 0,959 = 10,427 s
+        let s = retime_vtt(vtt, 2.0, 24000.0 / 1001.0 / 25.0);
+        assert!(s.contains("00:00:10.427 --> "), "{s}");
+        // fala que começa antes do zero e acaba depois: começa no zero
+        assert!(retime_vtt(vtt, 2.0, 1.0).starts_with("WEBVTT\n\n"));
+        assert!(retime_vtt(vtt, 2.0, 1.0).contains("00:00:10.000"));
+        assert!(retime_vtt("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nmeio\n", 2.0, 1.0).contains("00:00:00.000 --> 00:00:01.000\nmeio"));
     }
 
     #[test]

@@ -354,7 +354,7 @@ impl Orchestrator {
         let (pt, dtrack, vtrack) = pick_tracks(&v.tracks, &d.tracks)?;
         let sync = self.check_sync(&host, &v, vtrack, &audio, &d, dtrack).await?;
         let pt_track = d.tracks.iter().find(|t| t.n == pt).cloned().context("faixa da dublagem sumiu")?;
-        let out = self.join(&item.target.label(), &host, &audio, &pt_track, &sync).await?;
+        let out = self.join(&item.target.label(), (&host, &v), (&audio, &d), &pt_track, &sync).await?;
         let imported = match item.target {
             Target::Movie { .. } => self.import_joined(item.target, &item.title, Some(item.file_id), &out).await,
             Target::Episode { .. } => self.import_episode(item.target, &item.title, Some(item.file_id), &out).await,

@@ -352,7 +352,7 @@ impl Orchestrator {
         }
         let (v, d) = (self.probe_file(&host).await?, self.probe_file(&audio).await?);
         let (pt, dtrack, vtrack) = pick_tracks(&v.tracks, &d.tracks)?;
-        let sync = self.check_sync(&host, &v, vtrack, &audio, &d, dtrack).await?;
+        let sync = self.check_sync(&host, &v, vtrack, &audio, &d, dtrack, pt).await?;
         let pt_track = d.tracks.iter().find(|t| t.n == pt).cloned().context("faixa da dublagem sumiu")?;
         let out = self.join(&item.target.label(), (&host, &v), (&audio, &d), &pt_track, &sync).await?;
         let imported = match item.target {

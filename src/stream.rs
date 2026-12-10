@@ -1854,7 +1854,7 @@ impl Orchestrator {
     async fn try_join_dub(&self, job: &Job, dub_key: &str, dub: &ChasedDub) -> Result<()> {
         let (v, d) = (self.probe_file(&job.info.host_file).await?, self.probe_file(&dub.file).await?);
         let (pt, dtrack, vtrack) = crate::mux::pick_tracks(&v.tracks, &d.tracks)?;
-        let sync = self.check_sync(&job.info.host_file, &v, vtrack, &dub.file, &d, dtrack).await?;
+        let sync = self.check_sync(&job.info.host_file, &v, vtrack, &dub.file, &d, dtrack, pt).await?;
         let pt_track = d.tracks.iter().find(|t| t.n == pt).cloned().context("faixa da dublagem sumiu")?;
         let target = self.mux_target(&job.info).await?;
         let out = self.join(&target.label(), (&job.info.host_file, &v), (&dub.file, &d), &pt_track, &sync).await?;

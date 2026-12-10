@@ -22,6 +22,7 @@
 
 use crate::orchestrator::Orchestrator;
 use crate::search::Kind;
+use crate::syncscan::Probe;
 use crate::services::{Method, TorrentSource, url_encode};
 use crate::stream::{Candidate, folder_name, video_file};
 use anyhow::{Context, Result, bail};
@@ -39,7 +40,7 @@ use tracing::{info, warn};
 
 const JOBS_FILE: &str = "juntar.json";
 /// quadros de envelope por segundo (10 ms cada)
-const FPS: usize = 100;
+pub(crate) const FPS: usize = 100;
 /// taxa do áudio analisado (mono)
 const RATE: usize = 8000;
 /// trecho da dublagem comparado em cada ponto, e quanto procurar para cada lado
@@ -51,7 +52,7 @@ const POINTS: [f64; 3] = [0.2, 0.5, 0.8];
 /// de outro lugar do filme, 4–5
 const MIN_SHARPNESS: f32 = 10.0;
 /// diferença máxima entre os pontos para o atraso contar como fixo (s)
-const TOLERANCE: f64 = 0.1;
+pub(crate) const TOLERANCE: f64 = 0.1;
 /// quadros por segundo comuns entre versões
 const FRAME_RATES: [f64; 3] = [24000.0 / 1001.0, 24.0, 25.0];
 /// id do idioma "Portuguese (Brazil)" no Radarr e no Sonarr
@@ -196,14 +197,28 @@ impl MuxJob {
 
 // ------------------------------------------------------------ sincronia
 
+/// Energia (log da potência média) de um quadro de `hop` amostras, dada a
+/// soma dos quadrados.
+fn frame_energy(squares: f64, hop: usize) -> f32 {
+    (squares / hop as f64 + 1.0).ln() as f32
+}
+
+/// Energia do áudio a cada 10 ms.
+#[cfg(test)]
+fn energy(pcm: &[i16], rate: usize) -> Vec<f32> {
+    let hop = rate / FPS;
+    pcm.chunks_exact(hop).map(|c| frame_energy(c.iter().map(|&x| f64::from(x).powi(2)).sum(), hop)).collect()
+}
+
 /// Envelope de "ataques" do áudio: quanto a energia sobe a cada 10 ms. Batidas,
 /// portas, música e efeitos caem nos mesmos lugares na dublagem e no original.
+#[cfg(test)]
 fn envelope(pcm: &[i16], rate: usize) -> Vec<f32> {
-    let hop = rate / FPS;
-    let energy: Vec<f32> = pcm
-        .chunks_exact(hop)
-        .map(|c| (c.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / hop as f64 + 1.0).ln() as f32)
-        .collect();
+    onsets(&energy(pcm, rate))
+}
+
+/// Os ataques de uma série de energia, normalizados (média 0, desvio 1).
+pub(crate) fn onsets(energy: &[f32]) -> Vec<f32> {
     let mut onset: Vec<f32> = energy.windows(2).map(|w| (w[1] - w[0]).max(0.0)).collect();
     let n = onset.len().max(1) as f32;
     let mean = onset.iter().sum::<f32>() / n;
@@ -214,7 +229,7 @@ fn envelope(pcm: &[i16], rate: usize) -> Vec<f32> {
 
 /// Onde `probe` começa dentro de `reference`, em quadros, e a nitidez do pico
 /// (quantos desvios-padrão acima das outras posições).
-fn locate(reference: &[f32], probe: &[f32]) -> Option<(usize, f32)> {
+pub(crate) fn locate(reference: &[f32], probe: &[f32]) -> Option<(usize, f32)> {
     let n = reference.len().checked_sub(probe.len())? + 1;
     let scores: Vec<f32> = (0..n).map(|lag| reference[lag..lag + probe.len()].iter().zip(probe).map(|(a, b)| a * b).sum()).collect();
     let (best, peak) = scores.iter().copied().enumerate().max_by(|a, b| a.1.total_cmp(&b.1))?;
@@ -254,6 +269,149 @@ fn describe(offset: f64) -> String {
         "em sincronia".into()
     } else {
         format!("dublagem {:.2} s {}", offset.abs(), if offset > 0.0 { "atrasada" } else { "adiantada" })
+    }
+}
+
+/// A série de energia da dublagem no tempo do vídeo: o quadro k do vídeo é o
+/// k·`speed` da dublagem (interpolação linear) — o que o `asetrate` fazia.
+fn stretch(energy: &[f32], speed: f64) -> Vec<f32> {
+    if (speed - 1.0).abs() < 1e-9 {
+        return energy.to_vec();
+    }
+    let n = ((energy.len() as f64 - 1.0) / speed).max(0.0) as usize;
+    let at = |x: f64| {
+        let (i, f) = (x as usize, (x - x.floor()) as f32);
+        energy[i] * (1.0 - f) + energy.get(i + 1).copied().unwrap_or(energy[i]) * f
+    };
+    (0..n).map(|k| at(k as f64 * speed)).collect()
+}
+
+/// Energia a cada 10 ms das faixas comparadas (vídeo e dublagem) e da faixa
+/// PT da dublagem (onde cortar), decodificadas uma vez.
+pub(crate) struct Energies {
+    pub(crate) video: Vec<f32>,
+    pub(crate) dub: Vec<f32>,
+    pub(crate) pt: Vec<f32>,
+}
+
+/// Os três pontos do caminho rápido (`POINTS`), já nos ataques de vídeo e
+/// dublagem esticada: trecho de `PROBE_SECS` da dublagem procurado a
+/// ±`SEARCH_SECS` no vídeo. Atraso no tempo do vídeo.
+fn fast_probes(video: &[f32], dub: &[f32], duration: f64) -> Vec<(f64, Probe)> {
+    POINTS.iter().filter_map(|f| crate::syncscan::probe(video, dub, duration * f, PROBE_SECS, 0.0, SEARCH_SECS).map(|p| (duration * f, p))).collect()
+}
+
+/// Ponto do relatório: minuto do início do trecho, atraso em segundos da dublagem.
+fn point(at: f64, p: &Probe, speed: f64) -> Point {
+    Point { minute: at / 60.0, offset: speed * p.offset, sharpness: p.sharpness }
+}
+
+/// Há um par de pontos confiáveis que concorda (um degrau, não um corte geral).
+fn has_pair(points: &[Point]) -> bool {
+    let mut good: Vec<f64> = points.iter().filter(|p| p.sharpness >= MIN_SHARPNESS).map(|p| p.offset).collect();
+    good.sort_by(f64::total_cmp);
+    good.windows(2).any(|w| w[1] - w[0] <= TOLERANCE)
+}
+
+/// A recusa de hoje, com o que cada ponto mediu na mesma velocidade.
+fn refusal(points: &[Point]) -> String {
+    let seen: Vec<String> =
+        points.iter().map(|p| format!("{:.0} min: {}", p.minute, if p.sharpness >= MIN_SHARPNESS { describe(p.offset) } else { "não achou".into() })).collect();
+    format!("as duas versões não batem ({}). Provavelmente cortes diferentes (versão estendida, cena a mais) — escolha outra dublagem ou outro vídeo", seen.join("; "))
+}
+
+/// A sincronia a partir das energias: caminho rápido (três pontos que
+/// concordam, em alguma velocidade), senão o detector de saltos na
+/// velocidade em que dois pontos concordam (ou na mesma).
+pub(crate) fn sync_report(e: &Energies, vdur: f64, ddur: f64) -> Result<SyncReport> {
+    let video = onsets(&e.video);
+    let mut tried = vec![];
+    for speed in speeds(ddur / vdur) {
+        let fast = fast_probes(&video, &onsets(&stretch(&e.dub, speed)), vdur);
+        let points: Vec<Point> = fast.iter().map(|(at, p)| point(*at, p, speed)).collect();
+        info!("sincronia (velocidade {speed:.5}): {points:?}");
+        if let Some(offset) = agree(&points) {
+            return Ok(SyncReport { offset, speed, points });
+        }
+        tried.push((speed, points, fast));
+    }
+    let why = refusal(&tried[0].1);
+    let line: Vec<(f64, f64)> = tried[0].2.iter().filter(|(_, p)| p.sharpness >= MIN_SHARPNESS).map(|(_, p)| (p.at, p.offset)).collect();
+    if crate::syncscan::is_line(&line) {
+        bail!("{why}; os atrasos crescem em linha: outra velocidade, fora das conhecidas");
+    }
+    let pick = tried.iter().position(|(_, p, _)| has_pair(p)).unwrap_or(0);
+    let (speed, points, fast) = tried.swap_remove(pick);
+    let sharp: Vec<Probe> = fast.into_iter().map(|(_, p)| p).filter(|p| p.sharpness >= MIN_SHARPNESS).collect();
+    scan_jumps(e, &video, vdur, speed, points, &sharp).map_err(|err| anyhow::anyhow!("{why}; detector de saltos: {err:#}"))
+}
+
+/// O detector de saltos (`syncscan`) na velocidade `speed`.
+fn scan_jumps(e: &Energies, video: &[f32], vdur: f64, speed: f64, points: Vec<Point>, fast: &[Probe]) -> Result<SyncReport> {
+    let (dub, pt) = (onsets(&stretch(&e.dub, speed)), stretch(&e.pt, speed));
+    let signals = crate::syncscan::Signals { video, dub: &dub, pt: &pt };
+    let (segments, probes) = crate::syncscan::scan(&signals, fast, vdur)?;
+    info!("saltos (velocidade {speed:.5}, {} medidas confiáveis): {segments:?}", probes.len());
+    if segments.len() > 1 {
+        let list: Vec<String> = segments.iter().map(|s| format!("{:+.2} s desde o min {:.1}", speed * s.offset_s, s.start_video_s / 60.0)).collect();
+        bail!("saltos achados ({}), a junção por trechos ainda não existe", list.join("; "));
+    }
+    Ok(SyncReport { offset: speed * segments[0].offset_s, speed, points })
+}
+
+/// Um quadro de 10 ms intercalado (um canal por faixa, s16le): a energia de cada faixa.
+fn push_frame(out: &mut [Vec<f32>], chunk: &[u8]) {
+    let n = out.len();
+    let samples: Vec<i16> = chunk.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+    let hop = samples.len() / n.max(1);
+    for (ch, e) in out.iter_mut().enumerate() {
+        e.push(frame_energy(samples.iter().skip(ch).step_by(n).map(|&x| f64::from(x).powi(2)).sum(), hop));
+    }
+}
+
+/// Faixas a decodificar, (entrada, faixa) sem repetir, e o canal de cada
+/// papel (vídeo, dublagem comparada, PT). A mesma entrada quando o vídeo e a
+/// dublagem são o mesmo arquivo (`dubsync`).
+fn decode_plan(same_file: bool, vtrack: usize, dtrack: usize, pt: usize) -> (Vec<(usize, usize)>, [usize; 3]) {
+    let d = usize::from(!same_file);
+    let wanted = [(0, vtrack), (d, dtrack), (d, pt)];
+    let mut tracks: Vec<(usize, usize)> = vec![];
+    for w in wanted {
+        if !tracks.contains(&w) {
+            tracks.push(w);
+        }
+    }
+    (tracks.clone(), wanted.map(|w| tracks.iter().position(|t| *t == w).unwrap_or(0)))
+}
+
+/// Linha do ffmpeg que decodifica `tracks` juntas, numa thread: uma faixa por
+/// canal, mono 8 kHz, completada com silêncio até `secs`.
+fn decode_args(inputs: &[String], tracks: &[(usize, usize)], secs: f64) -> Vec<String> {
+    let mut args: Vec<String> = ["-nostdin", "-loglevel", "error", "-filter_threads", "1"].map(String::from).to_vec();
+    for i in inputs {
+        args.extend(["-threads".into(), "1".into(), "-i".into(), i.clone()]);
+    }
+    let chains: String = tracks.iter().enumerate().map(|(k, (i, t))| format!("[{i}:a:{t}]aformat=sample_fmts=s16:sample_rates={RATE}:channel_layouts=mono,apad[c{k}];")).collect();
+    let labels: String = (0..tracks.len()).map(|k| format!("[c{k}]")).collect();
+    let merge = if tracks.len() == 1 { "anull".to_owned() } else { format!("amerge=inputs={}", tracks.len()) };
+    args.extend(["-filter_complex".into(), format!("{chains}{labels}{merge}[m]")]);
+    args.extend(["-map", "[m]", "-t"].map(String::from));
+    args.extend([format!("{secs:.3}"), "-f".into(), "s16le".into(), "pipe:1".into()]);
+    args
+}
+
+/// Lê a saída do ffmpeg (`n` faixas intercaladas) quadro a quadro.
+async fn read_energies(stdout: tokio::process::ChildStdout, n: usize) -> Result<Vec<Vec<f32>>> {
+    use tokio::io::AsyncReadExt;
+    let mut reader = tokio::io::BufReader::with_capacity(1 << 16, stdout);
+    let mut chunk = vec![0u8; RATE / FPS * n * 2];
+    let mut out = vec![Vec::new(); n];
+    loop {
+        match reader.read_exact(&mut chunk).await {
+            Ok(_) => push_frame(&mut out, &chunk),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(out),
+            Err(e) => return Err(e.into()),
+        }
     }
 }
 
@@ -434,80 +592,45 @@ impl Orchestrator {
         Ok(probed(&serde_json::from_slice(&out.stdout)?))
     }
 
-    /// `len` segundos da faixa `track` a partir de `start`, em mono 8 kHz,
-    /// tocados `speed` vezes mais devagar (tempo da dublagem → tempo do vídeo).
-    async fn pcm(&self, file: &Path, track: usize, start: f64, len: f64, speed: f64) -> Result<Vec<i16>> {
+    /// As faixas da sincronia — a do vídeo (`vtrack`), a comparada da
+    /// dublagem (`dtrack`) e a PT dela (`pt`) — decodificadas UMA vez, num só
+    /// ffmpeg (`-threads 1`) em mono 8 kHz; só a energia a cada 10 ms fica na
+    /// memória (~4 bytes por faixa a cada 10 ms).
+    pub(crate) async fn sync_energies(&self, video: &Path, vtrack: usize, dub: &Path, dtrack: usize, pt: usize, secs: f64) -> Result<Energies> {
         let t = self.streamer()?.transcode.ffmpeg.clone();
-        // asetrate muda a velocidade sem artefatos (tom junto, que não importa aqui)
-        let filter = if (speed - 1.0).abs() < 1e-9 { format!("aresample={RATE}") } else { format!("aresample=48000,asetrate={},aresample={RATE}", (48000.0 * speed).round()) };
-        let args: Vec<String> = vec![
-            "-nostdin".into(),
-            "-loglevel".into(),
-            "error".into(),
-            "-ss".into(),
-            format!("{start:.3}"),
-            "-t".into(),
-            format!("{len:.3}"),
-            "-i".into(),
-            self.tool_path(file)?,
-            "-map".into(),
-            format!("0:a:{track}"),
-            "-ac".into(),
-            "1".into(),
-            "-af".into(),
-            filter,
-            "-f".into(),
-            "s16le".into(),
-            "pipe:1".into(),
-        ];
-        let out = tokio::time::timeout(Duration::from_secs(300), self.media_tool(&t, None).await?.args(&args).kill_on_drop(true).output())
-            .await
-            .context("a leitura do áudio demorou demais")??;
+        let same = video == dub;
+        let (tracks, roles) = decode_plan(same, vtrack, dtrack, pt);
+        let inputs: Vec<String> = if same { vec![self.tool_path(video)?] } else { vec![self.tool_path(video)?, self.tool_path(dub)?] };
+        let args = decode_args(&inputs, &tracks, secs);
+        let mut child = self.media_tool(&t, None).await?.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn()?;
+        let stdout = child.stdout.take().context("ffmpeg sem saída")?;
+        let mut energies = tokio::time::timeout(Duration::from_secs(900), read_energies(stdout, tracks.len())).await.context("a leitura do áudio demorou demais")??;
+        let out = child.wait_with_output().await?;
         if !out.status.success() {
             bail!("ffmpeg: {}", String::from_utf8_lossy(&out.stderr).trim());
         }
-        Ok(out.stdout.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect())
+        let mut take = |role: usize| std::mem::take(&mut energies[roles[role]]);
+        let (video, dub) = (take(0), take(1));
+        // a PT pode ser a própria faixa comparada (já tirada)
+        let pt = if roles[2] == roles[1] { dub.clone() } else { take(2) };
+        Ok(Energies { video, dub, pt })
     }
 
-    /// Mede o atraso da dublagem no minuto `at` do vídeo, supondo a velocidade `speed`.
-    async fn measure(&self, video: &Path, vtrack: usize, dub: &Path, dtrack: usize, at: f64, speed: f64) -> Result<Point> {
-        let reference = self.pcm(video, vtrack, at - SEARCH_SECS, PROBE_SECS + 2.0 * SEARCH_SECS, 1.0).await?;
-        let probe = self.pcm(dub, dtrack, at * speed, PROBE_SECS * speed, speed).await?;
-        let (lag, sharpness) = tokio::task::spawn_blocking(move || locate(&envelope(&reference, RATE), &envelope(&probe, RATE)))
-            .await?
-            .context("trecho curto demais para comparar")?;
-        // o trecho que começa em `at·speed` na dublagem aparece em
-        // `at − SEARCH + lag` no vídeo
-        let offset = speed * (SEARCH_SECS - lag as f64 / FPS as f64);
-        Ok(Point { minute: at / 60.0, offset, sharpness })
-    }
-
-    pub(crate) async fn check_sync(&self, video: &Path, v: &Probed, vtrack: usize, dub: &Path, d: &Probed, dtrack: usize) -> Result<SyncReport> {
+    /// Atraso (e velocidade) da dublagem em relação ao vídeo; com cortes
+    /// diferentes, os trechos (detector de saltos). `pt`: a faixa PT da
+    /// dublagem, onde se escolhe o ponto de corte.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn check_sync(&self, video: &Path, v: &Probed, vtrack: usize, dub: &Path, d: &Probed, dtrack: usize, pt: usize) -> Result<SyncReport> {
         if v.duration < 600.0 || d.duration < 600.0 {
             bail!("vídeo curto demais para conferir a sincronia");
         }
-        // o que se mediu na mesma velocidade é o que explica a recusa
-        let mut first = None;
-        for speed in speeds(d.duration / v.duration) {
-            let mut points = vec![];
-            for f in POINTS {
-                points.push(self.measure(video, vtrack, dub, dtrack, v.duration * f, speed).await?);
-            }
-            info!("sincronia (velocidade {speed:.5}): {points:?}");
-            if let Some(offset) = agree(&points) {
-                return Ok(SyncReport { offset, speed, points });
-            }
-            first.get_or_insert(points);
-        }
-        let seen: Vec<String> = first
-            .unwrap_or_default()
-            .iter()
-            .map(|p| format!("{:.0} min: {}", p.minute, if p.sharpness >= MIN_SHARPNESS { describe(p.offset) } else { "não achou".into() }))
-            .collect();
-        bail!(
-            "as duas versões não batem ({}). Provavelmente cortes diferentes (versão estendida, cena a mais) — escolha outra dublagem ou outro vídeo",
-            seen.join("; ")
-        )
+        let t0 = std::time::Instant::now();
+        let e = self.sync_energies(video, vtrack, dub, dtrack, pt, v.duration.max(d.duration) + 1.0).await?;
+        let decoded = t0.elapsed().as_secs_f64();
+        let (vdur, ddur) = (v.duration, d.duration);
+        let report = tokio::task::spawn_blocking(move || sync_report(&e, vdur, ddur)).await?;
+        info!("sincronia: áudio decodificado em {decoded:.1} s, conferido em {:.2} s", t0.elapsed().as_secs_f64() - decoded);
+        report
     }
 
     /// Junta o vídeo com a dublagem (primeira faixa, a padrão) e os áudios e
@@ -827,7 +950,7 @@ impl Orchestrator {
         let dub = &info.audio.host_file;
         let (v, d) = (self.probe_file(video).await?, self.probe_file(dub).await?);
         let (pt, dtrack, vtrack) = pick_tracks(&v.tracks, &d.tracks)?;
-        let sync = self.check_sync(video, &v, vtrack, dub, &d, dtrack).await?;
+        let sync = self.check_sync(video, &v, vtrack, dub, &d, dtrack, pt).await?;
         info!("{}: dublagem {:+.2} s, velocidade {:.5}", info.title, sync.offset, sync.speed);
         *job.sync.lock().unwrap() = Some(sync.clone());
 
@@ -1057,7 +1180,7 @@ mod tests {
         let (pt, dtrack, vtrack) = pick_tracks(&v.tracks, &d.tracks).unwrap();
         eprintln!("faixas: dublagem {pt}, comparadas {dtrack} × {vtrack}");
         let t0 = std::time::Instant::now();
-        let sync = orch.check_sync(&video, &v, vtrack, &dub, &d, dtrack).await;
+        let sync = orch.check_sync(&video, &v, vtrack, &dub, &d, dtrack, pt).await;
         eprintln!("conferência em {:.0} s: {sync:?}", t0.elapsed().as_secs_f64());
         let expect = env("EXPECT");
         if expect == "falha" {
@@ -1078,9 +1201,9 @@ mod tests {
         eprintln!("faixas do resultado: {:?}", o.tracks);
         assert_eq!(o.tracks.len(), v.tracks.len() + 1);
         let vpt = v.tracks.iter().find(|t| is_portuguese(t)).unwrap().n;
-        for f in POINTS {
-            let p = orch.measure(&video, vpt, &out, 0, v.duration * f, 1.0).await.unwrap();
-            eprintln!("resultado em {:.0} min: {:+.3} s (nitidez {:.0})", p.minute, p.offset, p.sharpness);
+        let e = orch.sync_energies(&video, vpt, &out, 0, 0, v.duration).await.unwrap();
+        for (at, p) in fast_probes(&onsets(&e.video), &onsets(&e.dub), v.duration) {
+            eprintln!("resultado em {:.0} min: {:+.3} s (nitidez {:.0})", at / 60.0, p.offset, p.sharpness);
             assert!(p.offset.abs() <= 0.05 && p.sharpness >= MIN_SHARPNESS);
         }
         // opcional: entrega a um filme de teste do Radarr (apague depois)
@@ -1234,6 +1357,169 @@ mod tests {
         assert!(got.contains("00:00:10.000 --> 00:00:12.000\nOlá, mundo"));
         assert!(!got.contains("antes do vídeo"));
     }
+
+
+    // ------------------------------------------------ detector de saltos
+
+    /// Energia sorteada a cada 10 ms (3-9, log): ataques sem padrão, como
+    /// ruído com volume variável.
+    fn noise(n: usize, seed: u32) -> Vec<f32> {
+        let mut x = seed;
+        (0..n)
+            .map(|_| {
+                x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                3.0 + 6.0 * ((x >> 16) & 0xffff) as f32 / 65535.0
+            })
+            .collect()
+    }
+
+    /// Vídeo de 600 s e dublagem com 3 s a mais no começo e `extra` s a mais
+    /// (negativo: a menos) a partir do segundo `at` do vídeo. `quiet`: a
+    /// faixa PT tem uma pausa no corte.
+    fn jumped(at: usize, extra: isize, quiet: bool) -> (Energies, f64, f64) {
+        let video = noise(60_000, 1);
+        let (j, x) = (at * FPS, extra.unsigned_abs());
+        let mut dub = noise(300, 2);
+        dub.extend(&video[..j]);
+        if extra > 0 {
+            dub.extend(noise(x, 3));
+        }
+        dub.extend(&video[j + if extra < 0 { x } else { 0 }..]);
+        let mut pt = dub.clone();
+        if quiet {
+            pt[j + 300 - 50..j + 300 + x + 50].iter_mut().for_each(|e| *e = 0.0);
+        }
+        let ddur = dub.len() as f64 / FPS as f64;
+        (Energies { video, dub, pt }, 600.0, ddur)
+    }
+
+    #[test]
+    fn fast_path_keeps_a_fixed_delay() {
+        let (e, vdur, ddur) = jumped(300, 0, false);
+        let r = sync_report(&e, vdur, ddur).unwrap();
+        assert!((r.offset - 3.0).abs() < 0.011 && r.speed == 1.0, "{r:?}");
+    }
+
+    #[test]
+    fn scan_finds_a_jump_and_needs_quiet_to_cut() {
+        // 0,67 s a mais na dublagem no min 7 (entre os pontos de 20 % e 50 %)
+        let (e, vdur, ddur) = jumped(420, 67, true);
+        let err = format!("{:#}", sync_report(&e, vdur, ddur).unwrap_err());
+        assert!(err.contains("+3.67 s desde o min 7.0") || err.contains("+3.67 s desde o min 6.9"), "{err}");
+        // sem pausa na PT em volta do corte: cortaria fala
+        let (e, vdur, ddur) = jumped(420, 67, false);
+        let err = format!("{:#}", sync_report(&e, vdur, ddur).unwrap_err());
+        assert!(err.contains("som contínuo"), "{err}");
+    }
+
+    #[test]
+    fn scan_refuses_unrelated_audio() {
+        let (mut e, vdur, ddur) = jumped(420, 67, true);
+        e.dub = noise(e.dub.len(), 9);
+        assert!(sync_report(&e, vdur, ddur).is_err());
+    }
+
+    #[test]
+    fn decodes_each_track_once() {
+        // dublagem dual: comparada (1) e PT (0) da mesma entrada
+        assert_eq!(decode_plan(false, 0, 1, 0), (vec![(0, 0), (1, 1), (1, 0)], [0, 1, 2]));
+        // a PT é a comparada: duas faixas só
+        assert_eq!(decode_plan(false, 0, 0, 0), (vec![(0, 0), (1, 0)], [0, 1, 1]));
+        // dubsync: o mesmo arquivo
+        assert_eq!(decode_plan(true, 1, 0, 0), (vec![(0, 1), (0, 0)], [0, 1, 1]));
+        let a = decode_args(&["v.mkv".into(), "d.mkv".into()], &[(0, 0), (1, 1)], 100.0).join(" ");
+        assert!(a.contains("-threads 1 -i v.mkv -threads 1 -i d.mkv"), "{a}");
+        assert!(a.contains("[1:a:1]aformat=sample_fmts=s16:sample_rates=8000:channel_layouts=mono,apad[c1];[c0][c1]amerge=inputs=2[m]"), "{a}");
+        assert!(a.ends_with("-map [m] -t 100.000 -f s16le pipe:1"));
+        // quadro intercalado: canal 0 em silêncio, canal 1 alto
+        let mut out = vec![vec![], vec![]];
+        let chunk: Vec<u8> = (0..160).flat_map(|i| if i % 2 == 0 { 0i16 } else { 1000 }.to_le_bytes()).collect();
+        push_frame(&mut out, &chunk);
+        assert_eq!(out[0], vec![0.0]);
+        assert!((out[1][0] - (1_000_001f64).ln() as f32).abs() < 1e-4);
+    }
+
+    /// Decodifica com o ffmpeg do PC, pela mesma linha do `sync_energies`.
+    fn decode_local(video: &str, dub: &str, secs: f64) -> Energies {
+        let bytes = run("ffmpeg", &decode_args(&[video.into(), dub.into()], &[(0, 0), (1, 0)], secs));
+        let mut out = vec![vec![], vec![]];
+        bytes.chunks_exact(RATE / FPS * 4).for_each(|c| push_frame(&mut out, c));
+        let dub = out.pop().unwrap();
+        Energies { video: out.pop().unwrap(), pt: dub.clone(), dub }
+    }
+
+    fn laz(name: &str) -> String {
+        let dir = std::env::var("ANUBIS_LAZ").unwrap_or_else(|_| std::env::temp_dir().join("laz").to_string_lossy().into_owned());
+        format!("{dir}/{name}")
+    }
+
+    // Calibração com áudio real (Lazarus S01E02: PT já sincronizado com o
+    // japonês; ver scripts no relatório). ANUBIS_LAZ=pasta binário --ignored calibrates_scan_thresholds --nocapture
+    #[test]
+    #[ignore]
+    fn calibrates_scan_thresholds() {
+        let t0 = std::time::Instant::now();
+        let e = decode_local(&laz("e02_jpn.wav"), &laz("e02_por.wav"), 1437.0);
+        eprintln!("decodificado em {:.1} s", t0.elapsed().as_secs_f64());
+        let (v, d) = (onsets(&e.video), onsets(&e.dub));
+        for len in [20.0, 40.0] {
+            let right: Vec<f32> = (6..137).filter_map(|i| crate::syncscan::probe(&v, &d, i as f64 * 10.0, len, 0.0, 12.0)).map(|p| p.sharpness).collect();
+            let wrong: Vec<f32> = (6..137).filter_map(|i| crate::syncscan::probe(&v, &d, i as f64 * 10.0, len, 40.0, 12.0)).map(|p| p.sharpness).collect();
+            let off: Vec<f32> = (6..137).filter_map(|i| crate::syncscan::probe(&v, &d, i as f64 * 10.0, len, 0.0, 12.0)).filter(|p| p.offset.abs() > 0.1).map(|p| p.sharpness).collect();
+            let q = |x: &[f32], f: f64| crate::syncscan::percentile(x, f);
+            eprintln!(
+                "janela {len} s: certas p5 {:.1} p10 {:.1} p50 {:.1} | deslocadas p50 {:.1} p95 {:.1} máx {:.1} | nitidez das que erraram o atraso: máx {:.1}",
+                q(&right, 0.05),
+                q(&right, 0.1),
+                q(&right, 0.5),
+                q(&wrong, 0.5),
+                q(&wrong, 0.95),
+                q(&wrong, 1.0),
+                q(&off, 1.0)
+            );
+        }
+        let q = |f: f64| crate::syncscan::percentile(&e.pt, f);
+        eprintln!("energia PT: p5 {:.1} p10 {:.1} p15 {:.1} p25 {:.1} p50 {:.1} p90 {:.1}", q(0.05), q(0.1), q(0.15), q(0.25), q(0.5), q(0.9));
+        for at in [462.6, 718.0, 900.0] {
+            let k = (at * FPS as f64) as usize;
+            let min = e.pt[k - 100..k + 100].windows(7).map(|w| w.iter().copied().fold(f32::MIN, f32::max)).fold(f32::MAX, f32::min);
+            eprintln!("{at} s: menor energia (máx em 70 ms) a ±1 s: {min:.1}");
+        }
+    }
+
+
+    // Os casos de verdade conhecida (gerados com ffmpeg a partir do PT real do
+    // Lazarus S01E02; o japonês faz o papel do vídeo). ANUBIS_LAZ=pasta
+    // binário --ignored detects_jumps_in_real_audio --nocapture
+    #[test]
+    #[ignore]
+    fn detects_jumps_in_real_audio() {
+        let vdur: f64 = 1435.968;
+        let mut failed = vec![];
+        for (case, ddur) in [("c_fast", 1438.968f64), ("c_drift", 1380.159), ("c_pos", 1439.638), ("c_neg", 1437.468), ("c_two", 1438.138), ("c_speech", 1439.638), ("c_dialog", 1439.638), ("c_noise", 1438.968)] {
+            let t0 = std::time::Instant::now();
+            let e = decode_local(&laz("e02_jpn.wav"), &laz(&format!("{case}.wav")), vdur.max(ddur) + 1.0);
+            let decoded = t0.elapsed().as_secs_f64();
+            let r = sync_report(&e, vdur, ddur);
+            eprintln!("{case}: decodificado {decoded:.1} s, detecção {:.2} s → {}", t0.elapsed().as_secs_f64() - decoded, r.as_ref().map_or_else(|e| format!("{e:#}"), |r| format!("{r:?}")));
+            let msg = r.as_ref().err().map(|e| format!("{e:#}")).unwrap_or_default();
+            let ok = match case {
+                "c_fast" => r.as_ref().is_ok_and(|r| (r.offset - 3.0).abs() <= 0.1),
+                "c_drift" => r.as_ref().is_ok_and(|r| (r.offset - 3.0).abs() <= 0.1 && (r.speed - 24000.0 / 1001.0 / 25.0).abs() < 1e-6),
+                "c_speech" => msg.contains("som contínuo"),
+                "c_noise" => r.is_err(),
+                "c_dialog" => msg.contains("sem som em comum"),
+                "c_pos" => msg.contains("+3.01 s desde o min 0.0; +3.68 s desde o min 6.4)"),
+                "c_neg" => msg.contains("+3.01 s desde o min 0.0; +1.51 s desde o min 11.1)"),
+                _ => msg.contains("+3.01 s desde o min 0.0; +3.68 s desde o min 6.4; +2.18 s desde o min 11.1)"),
+            };
+            if !ok {
+                failed.push(case);
+            }
+        }
+        assert!(failed.is_empty(), "falharam: {failed:?}");
+    }
+
 
     #[test]
     fn picks_the_dub_and_the_matching_original() {

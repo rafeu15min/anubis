@@ -44,6 +44,7 @@ mod season;
 mod services;
 mod stream;
 mod subs;
+mod syncscan;
 mod telegram;
 mod temas;
 mod tosho;

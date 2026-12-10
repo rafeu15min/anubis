@@ -96,7 +96,7 @@ impl Orchestrator {
             return Ok(None);
         }
         let Some(original) = p.tracks.iter().find(|t| !is_portuguese(t)) else { return Ok(None) };
-        let report = self.check_sync(file, &p, original.n, file, &p, first.n).await?;
+        let report = self.check_sync(file, &p, original.n, file, &p, first.n, first.n).await?;
         if (report.speed - 1.0).abs() > 1e-9 {
             bail!("a dublagem parece ter outra velocidade ({:.4}×)", report.speed);
         }

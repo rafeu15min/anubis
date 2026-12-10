@@ -100,6 +100,10 @@ impl Orchestrator {
         if (report.speed - 1.0).abs() > 1e-9 {
             bail!("a dublagem parece ter outra velocidade ({:.4}×)", report.speed);
         }
+        // a correção daqui (player e cópia) só desloca um atraso fixo
+        if report.segments.len() > 1 {
+            bail!("a dublagem tem cortes diferentes do original ({})", crate::mux::describe_segments(&report.segments));
+        }
         Ok(Some(report.offset))
     }
 

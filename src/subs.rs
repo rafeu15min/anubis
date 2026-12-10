@@ -148,10 +148,16 @@ pub fn shift_vtt(vtt: &str, shift: f64) -> String {
 /// (cabeçalho, NOTE, STYLE) ficam, menos os que vêm colados a uma fala
 /// descartada.
 pub fn retime_vtt(vtt: &str, offset: f64, speed: f64) -> String {
+    retime_vtt_with(vtt, &|t| (t - offset) / speed)
+}
+
+/// Como `retime_vtt`, com o tempo novo de cada instante dado por `map` (a
+/// junção por trechos: `syncscan::dub_to_video`).
+pub fn retime_vtt_with(vtt: &str, map: &dyn Fn(f64) -> f64) -> String {
     let mut out = String::new();
     let mut skipping = false;
     for block in vtt.replace("\r\n", "\n").split("\n\n") {
-        let cue = retime_cue(block, offset, speed);
+        let cue = retime_cue(block, map);
         if let Some(kept) = &cue {
             skipping = kept.is_none();
         }
@@ -166,13 +172,13 @@ pub fn retime_vtt(vtt: &str, offset: f64, speed: f64) -> String {
 
 /// Uma fala com os tempos reescritos. `None`: o bloco não é fala;
 /// `Some(None)`: fala descartada (acabou antes do zero ou tempo ilegível).
-fn retime_cue(block: &str, offset: f64, speed: f64) -> Option<Option<String>> {
+fn retime_cue(block: &str, map: &dyn Fn(f64) -> f64) -> Option<Option<String>> {
     let lines: Vec<&str> = block.lines().collect();
     let pos = lines.iter().position(|l| l.contains("-->"))?;
     let (a, rest) = lines[pos].split_once("-->")?;
     let (b, settings) = rest.trim().split_once(' ').unwrap_or((rest.trim(), ""));
     let (Some(a), Some(b)) = (parse_ts(a), parse_ts(b)) else { return Some(None) };
-    let (a, b) = ((a - offset) / speed, (b - offset) / speed);
+    let (a, b) = (map(a), map(b));
     if b <= 0.0 {
         return Some(None);
     }

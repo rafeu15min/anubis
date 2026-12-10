@@ -443,6 +443,29 @@ pub(crate) fn scan(s: &Signals, fast: &[Probe], duration: f64) -> Result<(Vec<Se
     Ok((segments, sc.probes))
 }
 
+/// Pedaços da dublagem para a junção (`join`), no tempo dela já na
+/// velocidade do vídeo: (silêncio antes, início, fim) em s. Salto negativo
+/// (o vídeo tem cena a mais): silêncio e a dublagem recomeça onde parou.
+pub(crate) fn pieces(segments: &[Segment], speed: f64) -> Vec<(f64, f64, Option<f64>)> {
+    let offset = |i: usize| segments[i].offset_s / speed;
+    let piece = |i: usize| {
+        let silence = (if i == 0 { -offset(0) } else { offset(i - 1) - offset(i) }).max(0.0);
+        let end = segments.get(i + 1).map(|n| n.start_video_s + offset(i));
+        (silence, segments[i].start_video_s + silence + offset(i), end)
+    };
+    (0..segments.len()).map(piece).collect()
+}
+
+/// Tempo da dublagem (s, no arquivo dela) → tempo do vídeo, pelos mesmos
+/// pedaços do `join` (o que cai num trecho cortado gruda no fim do anterior).
+pub(crate) fn dub_to_video(t: f64, segments: &[Segment], speed: f64) -> f64 {
+    let p = pieces(segments, speed);
+    let i = p.iter().rposition(|(_, start, _)| start * speed <= t).unwrap_or(0);
+    let offset = segments[i].offset_s / speed;
+    let v = t / speed - offset;
+    p[i].2.map_or(v, |end| v.min(end - offset))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,5 +487,23 @@ mod tests {
         // Lazarus S01E13: degrau
         assert!(!is_line(&[(300.0, 3.01), (720.0, 3.68), (1140.0, 3.68)]));
         assert!(!is_line(&[(300.0, 3.0), (720.0, 3.0), (1140.0, 3.0)]));
+    }
+
+    #[test]
+    fn pieces_cut_and_pad() {
+        let seg = |s, o| Segment { start_video_s: s, offset_s: o };
+        // atraso inicial 3 s; +0,67 s no min 8; −1,5 s no min 12
+        let p = pieces(&[seg(0.0, 3.0), seg(480.0, 3.67), seg(720.0, 2.17)], 1.0);
+        assert_eq!(p[0], (0.0, 3.0, Some(483.0)));
+        assert!((p[1].1 - 483.67).abs() < 1e-9 && (p[1].2.unwrap() - 723.67).abs() < 1e-9);
+        assert!((p[2].0 - 1.5).abs() < 1e-9 && (p[2].1 - 723.67).abs() < 1e-9 && p[2].2.is_none());
+        // atraso inicial negativo: silêncio na frente
+        assert_eq!(pieces(&[seg(0.0, -2.0)], 1.0)[0], (2.0, 0.0, None));
+        // tempo da dublagem → vídeo
+        let s = [seg(0.0, 3.0), seg(480.0, 3.67)];
+        assert!((dub_to_video(103.0, &s, 1.0) - 100.0).abs() < 1e-9);
+        assert!((dub_to_video(503.67, &s, 1.0) - 500.0).abs() < 1e-9);
+        // dentro do trecho cortado: gruda no corte
+        assert!((dub_to_video(483.3, &s, 1.0) - 480.0).abs() < 1e-9);
     }
 }

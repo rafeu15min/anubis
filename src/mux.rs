@@ -22,7 +22,7 @@
 
 use crate::orchestrator::Orchestrator;
 use crate::search::Kind;
-use crate::syncscan::Probe;
+use crate::syncscan::{Probe, Segment};
 use crate::services::{Method, TorrentSource, url_encode};
 use crate::stream::{Candidate, folder_name, video_file};
 use anyhow::{Context, Result, bail};
@@ -146,12 +146,22 @@ struct MuxInfo {
 /// Resultado da conferência de sincronia.
 #[derive(Debug, Clone, Serialize)]
 pub struct SyncReport {
-    /// segundos a cortar do início da dublagem (negativo: silêncio a acrescentar)
+    /// segundos a cortar do início da dublagem (negativo: silêncio a
+    /// acrescentar) — o do primeiro trecho
     pub offset: f64,
     /// duração da dublagem ÷ duração do vídeo nas cenas em comum (1 = mesma velocidade)
     pub speed: f64,
     /// cada ponto conferido: minuto do filme, atraso medido e nitidez do pico
     pub points: Vec<Point>,
+    /// trechos com atrasos diferentes (cortes diferentes, `syncscan`); um só
+    /// quando o atraso é fixo
+    pub segments: Vec<Segment>,
+}
+
+impl SyncReport {
+    fn fixed(offset: f64, speed: f64, points: Vec<Point>) -> Self {
+        Self { offset, speed, points, segments: vec![Segment { start_video_s: 0.0, offset_s: offset }] }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -331,7 +341,7 @@ pub(crate) fn sync_report(e: &Energies, vdur: f64, ddur: f64) -> Result<SyncRepo
         let points: Vec<Point> = fast.iter().map(|(at, p)| point(*at, p, speed)).collect();
         info!("sincronia (velocidade {speed:.5}): {points:?}");
         if let Some(offset) = agree(&points) {
-            return Ok(SyncReport { offset, speed, points });
+            return Ok(SyncReport::fixed(offset, speed, points));
         }
         tried.push((speed, points, fast));
     }
@@ -350,13 +360,17 @@ pub(crate) fn sync_report(e: &Energies, vdur: f64, ddur: f64) -> Result<SyncRepo
 fn scan_jumps(e: &Energies, video: &[f32], vdur: f64, speed: f64, points: Vec<Point>, fast: &[Probe]) -> Result<SyncReport> {
     let (dub, pt) = (onsets(&stretch(&e.dub, speed)), stretch(&e.pt, speed));
     let signals = crate::syncscan::Signals { video, dub: &dub, pt: &pt };
-    let (segments, probes) = crate::syncscan::scan(&signals, fast, vdur)?;
-    info!("saltos (velocidade {speed:.5}, {} medidas confiáveis): {segments:?}", probes.len());
-    if segments.len() > 1 {
-        let list: Vec<String> = segments.iter().map(|s| format!("{:+.2} s desde o min {:.1}", speed * s.offset_s, s.start_video_s / 60.0)).collect();
-        bail!("saltos achados ({}), a junção por trechos ainda não existe", list.join("; "));
-    }
-    Ok(SyncReport { offset: speed * segments[0].offset_s, speed, points })
+    let (found, probes) = crate::syncscan::scan(&signals, fast, vdur)?;
+    // atrasos em segundos da dublagem, como o `offset`
+    let segments: Vec<Segment> = found.iter().map(|s| Segment { start_video_s: s.start_video_s, offset_s: speed * s.offset_s }).collect();
+    info!("sincronia por trechos (velocidade {speed:.5}, {} medidas confirmadas): {}", probes.len(), describe_segments(&segments));
+    Ok(SyncReport { offset: segments[0].offset_s, speed, points, segments })
+}
+
+/// Os trechos, em palavras (para o registro e os testes).
+pub(crate) fn describe_segments(segments: &[Segment]) -> String {
+    let list: Vec<String> = segments.iter().map(|s| format!("{:+.2} s desde o min {:.1}", s.offset_s, s.start_video_s / 60.0)).collect();
+    list.join("; ")
 }
 
 /// Um quadro de 10 ms intercalado (um canal por faixa, s16le): a energia de cada faixa.
@@ -675,8 +689,8 @@ impl Orchestrator {
     }
 
     /// A legenda `sub` da dublagem em WebVTT, com os tempos já no referencial
-    /// do vídeo: t_vídeo = (t_dublagem − offset) ÷ speed, o mesmo corte e
-    /// velocidade que o filtro do `join` aplica ao áudio. Gravada em `dir`
+    /// do vídeo: t_vídeo = (t_dublagem − offset) ÷ speed no trecho em que cai,
+    /// os mesmos cortes e velocidade que o filtro do `join` aplica ao áudio. Gravada em `dir`
     /// (a pasta do arquivo juntado, que o ffmpeg do container enxerga).
     async fn retimed_subtitle(&self, dub: &Path, sub: &SubTrack, sync: &SyncReport, dir: &Path) -> Result<PathBuf> {
         let t = self.streamer()?.transcode.ffmpeg.clone();
@@ -687,7 +701,8 @@ impl Orchestrator {
         if !out.status.success() {
             bail!("ffmpeg (legenda): {}", String::from_utf8_lossy(&out.stderr).trim());
         }
-        let vtt = crate::subs::retime_vtt(&String::from_utf8_lossy(&out.stdout), sync.offset, sync.speed);
+        // os mesmos trechos do áudio (um só: (t − offset) ÷ speed, como antes)
+        let vtt = crate::subs::retime_vtt_with(&String::from_utf8_lossy(&out.stdout), &|t| crate::syncscan::dub_to_video(t, &sync.segments, sync.speed));
         if !vtt.contains("-->") {
             bail!("nenhuma fala sobrou depois de acertar os tempos");
         }
@@ -708,8 +723,11 @@ struct JoinFiles {
 }
 
 /// Filtro da dublagem: corta o atraso (ou acrescenta silêncio), acerta a
-/// velocidade e fixa o layout de canais.
+/// velocidade e fixa o layout de canais. Com vários trechos, `pieces_chain`.
 fn dub_chain(pt: &Track, sync: &SyncReport) -> String {
+    if sync.segments.len() > 1 {
+        return format!("{},aformat=channel_layouts={}", pieces_chain(sync), aac_layout(pt.channels).0);
+    }
     let mut chain = if sync.offset >= 0.0 {
         format!("atrim=start={:.3},asetpts=PTS-STARTPTS", sync.offset)
     } else {
@@ -722,6 +740,43 @@ fn dub_chain(pt: &Track, sync: &SyncReport) -> String {
     // layout padrão: sem ele (dublagem com layout "unknown") o AAC grava os
     // canais num PCE, que os navegadores recusam ("não tocou no navegador")
     chain.push_str(&format!(",aformat=channel_layouts={}", aac_layout(pt.channels).0));
+    chain
+}
+
+/// duração das rampas de volume nas emendas entre trechos (s)
+const SEAM_FADE: f64 = 0.03;
+
+/// Filtro por trechos: velocidade primeiro (`atempo`), depois um `atrim`
+/// por trecho (`syncscan::pieces`, tempo já na velocidade do vídeo), rampas
+/// de 30 ms nas emendas, silêncio (`adelay`) onde o vídeo tem cena a mais ou
+/// a dublagem começa adiantada, e `concat`. Termina num rótulo implícito
+/// (o chamador põe `[dub]`).
+fn pieces_chain(sync: &SyncReport) -> String {
+    let pieces = crate::syncscan::pieces(&sync.segments, sync.speed);
+    let n = pieces.len();
+    let tempo = if (sync.speed - 1.0).abs() > 1e-9 { format!("atempo={:.9},", sync.speed) } else { String::new() };
+    let split: String = (0..n).map(|i| format!("[p{i}]")).collect();
+    let parts: String = pieces.iter().enumerate().map(|(i, p)| format!(";[p{i}]{}[q{i}]", piece_chain(*p, i > 0))).collect();
+    let joined: String = (0..n).map(|i| format!("[q{i}]")).collect();
+    format!("{tempo}asplit={n}{split}{parts};{joined}concat=n={n}:v=0:a=1")
+}
+
+/// Um trecho: (silêncio antes, início, fim) da dublagem; `fade_in` quando
+/// há uma emenda antes.
+fn piece_chain((silence, start, end): (f64, f64, Option<f64>), fade_in: bool) -> String {
+    let mut chain = match end {
+        Some(e) => format!("atrim=start={start:.3}:end={e:.3},asetpts=PTS-STARTPTS"),
+        None => format!("atrim=start={start:.3},asetpts=PTS-STARTPTS"),
+    };
+    if fade_in {
+        chain.push_str(&format!(",afade=t=in:d={SEAM_FADE}"));
+    }
+    if let Some(e) = end {
+        chain.push_str(&format!(",afade=t=out:st={:.3}:d={SEAM_FADE}", (e - start - SEAM_FADE).max(0.0)));
+    }
+    if silence > 0.0 {
+        chain.push_str(&format!(",adelay=delays={}:all=1", (silence * 1000.0).round()));
+    }
     chain
 }
 
@@ -951,7 +1006,7 @@ impl Orchestrator {
         let (v, d) = (self.probe_file(video).await?, self.probe_file(dub).await?);
         let (pt, dtrack, vtrack) = pick_tracks(&v.tracks, &d.tracks)?;
         let sync = self.check_sync(video, &v, vtrack, dub, &d, dtrack, pt).await?;
-        info!("{}: dublagem {:+.2} s, velocidade {:.5}", info.title, sync.offset, sync.speed);
+        info!("{}: dublagem {}, velocidade {:.5}", info.title, describe_segments(&sync.segments), sync.speed);
         *job.sync.lock().unwrap() = Some(sync.clone());
 
         job.set(Step::Joining, None);
@@ -1295,7 +1350,7 @@ mod tests {
     #[test]
     fn join_args_add_the_dub_subtitle_after_the_video_ones() {
         let pt = Track { n: 1, lang: "por".into(), title: String::new(), channels: 2 };
-        let sync = SyncReport { offset: 2.0, speed: 1.0, points: vec![] };
+        let sync = SyncReport::fixed(2.0, 1.0, vec![]);
         let files = |sub: Option<&str>| JoinFiles { video: "v.mkv".into(), dub: "d.mkv".into(), sub: sub.map(String::from), out: "o.mkv".into(), mp4: false };
         let with = join_args(&files(Some("pt.vtt")), &pt, &sync, 2).join(" ");
         assert!(with.contains("-i v.mkv -i d.mkv -i v.mkv -i pt.vtt -filter_complex [1:a:1]atrim=start=2.000,asetpts=PTS-STARTPTS,aformat=channel_layouts=stereo[dub]"));
@@ -1339,7 +1394,7 @@ mod tests {
 
         let (v, d) = (probe_local(&p("video.mkv")), probe_local(&p("dub.mkv")));
         let s = dub_subtitle(&v.subs, &d.subs).expect("legenda PT da dublagem");
-        let sync = SyncReport { offset: 2.0, speed: 1.0, points: vec![] };
+        let sync = SyncReport::fixed(2.0, 1.0, vec![]);
         let vtt = crate::subs::retime_vtt(&String::from_utf8_lossy(&run("ffmpeg", &subtitle_args(&p("dub.mkv"), s.n))), sync.offset, sync.speed);
         std::fs::write(dir.join("legenda-pt.vtt"), &vtt).unwrap();
         let files = JoinFiles { video: p("video.mkv"), dub: p("dub.mkv"), sub: Some(p("legenda-pt.vtt")), out: p("out.mkv"), mp4: false };
@@ -1404,12 +1459,47 @@ mod tests {
     fn scan_finds_a_jump_and_needs_quiet_to_cut() {
         // 0,67 s a mais na dublagem no min 7 (entre os pontos de 20 % e 50 %)
         let (e, vdur, ddur) = jumped(420, 67, true);
-        let err = format!("{:#}", sync_report(&e, vdur, ddur).unwrap_err());
-        assert!(err.contains("+3.67 s desde o min 7.0") || err.contains("+3.67 s desde o min 6.9"), "{err}");
+        let r = sync_report(&e, vdur, ddur).unwrap();
+        assert_eq!(r.segments.len(), 2, "{r:?}");
+        assert!((r.offset - 3.0).abs() < 0.011 && (r.segments[1].offset_s - 3.67).abs() < 0.011, "{r:?}");
+        assert!((r.segments[1].start_video_s - 420.0).abs() <= 1.0, "{r:?}");
         // sem pausa na PT em volta do corte: cortaria fala
         let (e, vdur, ddur) = jumped(420, 67, false);
         let err = format!("{:#}", sync_report(&e, vdur, ddur).unwrap_err());
         assert!(err.contains("som contínuo"), "{err}");
+        // vídeo com 1,5 s a mais (salto negativo)
+        let (e, vdur, ddur) = jumped(420, -150, true);
+        let r = sync_report(&e, vdur, ddur).unwrap();
+        assert!((r.segments[1].offset_s - 1.5).abs() < 0.011 && (r.segments[1].start_video_s - 420.0).abs() <= 1.0, "{r:?}");
+    }
+
+    #[test]
+    fn subtitle_follows_the_segments() {
+        let segs = [Segment { start_video_s: 0.0, offset_s: 3.0 }, Segment { start_video_s: 480.0, offset_s: 3.67 }];
+        let vtt = "WEBVTT\n\n00:01:43.000 --> 00:01:45.000\nantes\n\n00:08:23.670 --> 00:08:25.670\ndepois\n";
+        let s = crate::subs::retime_vtt_with(vtt, &|t| crate::syncscan::dub_to_video(t, &segs, 1.0));
+        assert!(s.contains("00:01:40.000 --> 00:01:42.000\nantes"), "{s}");
+        assert!(s.contains("00:08:20.000 --> 00:08:22.000\ndepois"), "{s}");
+    }
+
+    #[test]
+    fn join_filter_by_segments() {
+        let pt = Track { n: 1, lang: "por".into(), title: String::new(), channels: 2 };
+        let seg = |s, o| Segment { start_video_s: s, offset_s: o };
+        // um trecho: o filtro de sempre
+        assert_eq!(dub_chain(&pt, &SyncReport::fixed(-1.5, 1.0, vec![])), "adelay=delays=1500:all=1,aformat=channel_layouts=stereo");
+        let sync = SyncReport { offset: 3.0, speed: 1.0, points: vec![], segments: vec![seg(0.0, 3.0), seg(480.0, 3.67), seg(720.0, 2.17)] };
+        assert_eq!(
+            dub_chain(&pt, &sync),
+            "asplit=3[p0][p1][p2]\
+             ;[p0]atrim=start=3.000:end=483.000,asetpts=PTS-STARTPTS,afade=t=out:st=479.970:d=0.03[q0]\
+             ;[p1]atrim=start=483.670:end=723.670,asetpts=PTS-STARTPTS,afade=t=in:d=0.03,afade=t=out:st=239.970:d=0.03[q1]\
+             ;[p2]atrim=start=723.670,asetpts=PTS-STARTPTS,afade=t=in:d=0.03,adelay=delays=1500:all=1[q2]\
+             ;[q0][q1][q2]concat=n=3:v=0:a=1,aformat=channel_layouts=stereo"
+        );
+        // velocidade antes dos trechos; os cortes no tempo já acelerado
+        let sync = SyncReport { offset: 2.0, speed: 0.5, points: vec![], segments: vec![seg(0.0, 2.0), seg(100.0, 3.0)] };
+        assert!(dub_chain(&pt, &sync).starts_with("atempo=0.500000000,asplit=2[p0][p1];[p0]atrim=start=4.000:end=104.000,"));
     }
 
     #[test]
@@ -1488,6 +1578,11 @@ mod tests {
     }
 
 
+    /// Trechos achados × verdade: atrasos a ±0,1 s, posição do corte a ±1 s.
+    fn segments_match(r: &SyncReport, truth: &[(f64, f64)]) -> bool {
+        r.segments.len() == truth.len() && r.segments.iter().zip(truth).all(|(s, (at, o))| (s.start_video_s - at).abs() <= 1.0 && (s.offset_s - o).abs() <= 0.1)
+    }
+
     // Os casos de verdade conhecida (gerados com ffmpeg a partir do PT real do
     // Lazarus S01E02; o japonês faz o papel do vídeo). ANUBIS_LAZ=pasta
     // binário --ignored detects_jumps_in_real_audio --nocapture
@@ -1509,9 +1604,10 @@ mod tests {
                 "c_speech" => msg.contains("som contínuo"),
                 "c_noise" => r.is_err(),
                 "c_dialog" => msg.contains("sem som em comum"),
-                "c_pos" => msg.contains("+3.01 s desde o min 0.0; +3.68 s desde o min 6.4)"),
-                "c_neg" => msg.contains("+3.01 s desde o min 0.0; +1.51 s desde o min 11.1)"),
-                _ => msg.contains("+3.01 s desde o min 0.0; +3.68 s desde o min 6.4; +2.18 s desde o min 11.1)"),
+                // verdade: atrasos 3,0 (+0,01 do próprio E02) → 3,67 em 6:23,55; → −1,5 em 11:06,6
+                "c_pos" => r.as_ref().is_ok_and(|r| segments_match(r, &[(0.0, 3.0), (383.55, 3.67)])),
+                "c_neg" => r.as_ref().is_ok_and(|r| segments_match(r, &[(0.0, 3.0), (666.6, 1.5)])),
+                _ => r.as_ref().is_ok_and(|r| segments_match(r, &[(0.0, 3.0), (383.55, 3.67), (666.6, 2.17)])),
             };
             if !ok {
                 failed.push(case);
@@ -1520,6 +1616,40 @@ mod tests {
         assert!(failed.is_empty(), "falharam: {failed:?}");
     }
 
+
+    // O filtro do `join` aplicado com o ffmpeg do PC à "dublagem" de cada
+    // caso; o resultado, medido de novo contra o vídeo em janelas de 20 s a
+    // cada 30 s, tem de estar a ≤ 0,1 s em todas as confiáveis (nitidez ≥ 10;
+    // com 5, duas janelas isoladas da dublagem esticada pelo atempo deram
+    // picos errados) longe dos cortes.
+    // ANUBIS_LAZ=pasta binário --ignored joined_segments_resync --nocapture
+    #[test]
+    #[ignore]
+    fn joined_segments_resync_with_local_ffmpeg() {
+        let vdur: f64 = 1435.968;
+        let pt = Track { n: 0, lang: "por".into(), title: String::new(), channels: 1 };
+        for (case, ddur) in [("c_pos", 1439.638f64), ("c_neg", 1437.468), ("c_two", 1438.138), ("c_drift", 1380.159), ("c_fast", 1438.968)] {
+            let e = decode_local(&laz("e02_jpn.wav"), &laz(&format!("{case}.wav")), vdur.max(ddur) + 1.0);
+            let sync = sync_report(&e, vdur, ddur).unwrap();
+            let out = std::env::temp_dir().join(format!("anubis-juntado-{case}.wav")).to_string_lossy().into_owned();
+            let filter = format!("[0:a:0]{}[dub]", dub_chain(&pt, &sync));
+            run("ffmpeg", &["-nostdin", "-y", "-loglevel", "error", "-i", &laz(&format!("{case}.wav")), "-filter_complex", &filter, "-map", "[dub]", "-ar", "8000", &out].map(String::from));
+            let j = decode_local(&laz("e02_jpn.wav"), &out, vdur + 1.0);
+            let (v, d) = (onsets(&j.video), onsets(&j.dub));
+            let cuts: Vec<f64> = sync.segments.iter().skip(1).map(|s| s.start_video_s).collect();
+            let far = |at: f64| cuts.iter().all(|c| (c - at).abs() > 12.0);
+            let residual: Vec<f64> = (2..47)
+                .map(|i| f64::from(i) * 30.0)
+                .filter(|at| far(*at))
+                .filter_map(|at| crate::syncscan::probe(&v, &d, at - 10.0, 20.0, 0.0, 3.0))
+                .filter(|p| p.sharpness >= MIN_SHARPNESS)
+                .map(|p| p.offset)
+                .collect();
+            let worst = residual.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+            eprintln!("{case}: {} — {} janelas confiáveis, pior resíduo {worst:.3} s; {:?}", describe_segments(&sync.segments), residual.len(), residual);
+            assert!(residual.len() >= 10 && worst <= 0.1, "{case}");
+        }
+    }
 
     #[test]
     fn picks_the_dub_and_the_matching_original() {

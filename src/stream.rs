@@ -80,7 +80,13 @@ const PROBE_WAIT: Duration = Duration::from_secs(120);
 /// tempo máximo esperando a legenda em português aparecer depois da busca
 /// no Bazarr; passado isso, falha — nunca libera o vídeo em inglês sem
 /// legenda em português no disco
-const SUBTITLE_WAIT_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+const SUBTITLE_WAIT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// No "Assistir" de uma versão sem dublagem, quanto esperar a sonda (legendas
+/// embutidas) e a busca de dublagem avulsa dizerem se há português antes de
+/// seguir com ela; sem resposta nesse tempo é "não sei" e segue como antes.
+const SUB_GATE_WAIT: Duration = Duration::from_secs(40);
+/// Versões trocadas por falta de português num mesmo "Assistir" (até 3 tentadas).
+const MAX_SUB_SWITCHES: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -162,6 +168,9 @@ pub struct MediaInfo {
     /// faixas de legenda em texto embutidas: (posição entre as legendas, idioma, título)
     #[serde(skip)]
     pub subs: Vec<(usize, String, String)>,
+    /// o ffprobe falhou ou estourou o tempo: `subs` vazio quer dizer "não sei"
+    #[serde(skip)]
+    pub probe_failed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -191,6 +200,9 @@ pub struct Job {
     /// busca (em paralelo ao vídeo) de uma dublagem avulsa pra juntar na
     /// hora; `None` = candidato já em português, nada a buscar
     dub_chase: StdMutex<Option<tokio::task::JoinHandle<DubChase>>>,
+    /// a busca de dublagem avulsa terminou: achou (`Some(true)`) ou não;
+    /// `None` = ainda buscando (ou sem busca)
+    dub_found: StdMutex<Option<bool>>,
     /// motivo da falha definitiva (vai para `pedidos.json`, ver `give_up`)
     gave_up: StdMutex<Option<String>>,
 }
@@ -209,6 +221,7 @@ impl Job {
             dub: StdMutex::new(None),
             jellyfin: StdMutex::new(None),
             dub_chase: StdMutex::new(None),
+            dub_found: StdMutex::new(None),
         })
     }
     pub fn phase(&self) -> (Phase, Option<String>) {
@@ -246,6 +259,12 @@ impl Job {
     }
     fn take_dub_chase(&self) -> Option<tokio::task::JoinHandle<DubChase>> {
         self.dub_chase.lock().unwrap().take()
+    }
+    fn set_dub_found(&self, found: bool) {
+        *self.dub_found.lock().unwrap() = Some(found);
+    }
+    fn dub_found(&self) -> Option<bool> {
+        *self.dub_found.lock().unwrap()
     }
     fn snapshot(&self) -> JobInfo {
         JobInfo { phase: self.phase().0, failure: self.gave_up(), ..self.info.clone() }
@@ -331,9 +350,10 @@ struct Replace {
 
 fn playable(title: &str) -> u8 {
     let t = title.to_lowercase();
-    if ["x265", "h265", "h.265", "hevc"].iter().any(|k| t.contains(k)) {
+    // "H 264": nomes com os pontos trocados por espaço ("DDP5 1 H 264-FLUX")
+    if ["x265", "h265", "h.265", "h 265", "hevc"].iter().any(|k| t.contains(k)) {
         0
-    } else if ["x264", "h264", "h.264", "avc", "yts", "yify", "av1"].iter().any(|k| t.contains(k)) {
+    } else if ["x264", "h264", "h.264", "h 264", "avc", "yts", "yify", "av1"].iter().any(|k| t.contains(k)) {
         2
     } else {
         1
@@ -420,25 +440,55 @@ pub(crate) fn all_candidates(releases: Vec<Value>) -> Vec<Candidate> {
 /// episódio avulso antes de pacote; depois as que tocam no navegador; depois
 /// as com fontes suficientes para tocar enquanto baixam (um Bluray mal
 /// semeado perde para o WEB); depois a preferência do próprio Radarr/Sonarr e
-/// as mais semeadas.
+/// as mais semeadas. Logo depois do português, as que indicam legenda em
+/// português (nome ou faixas do Anime Tosho); e, só como desempate antes do
+/// peso, o WEB-DL de streaming antes do resto (HDTV).
 fn sort_candidates(list: &mut [Candidate]) {
     list.sort_by_key(|c| {
         (
             c.rejected,
             !c.portuguese(),
+            !c.portuguese_subs_hint(),
             c.pack,
             std::cmp::Reverse(c.playable),
             c.seeders < ENOUGH_SEEDERS,
+            !streaming_web(&c.title),
             c.raw["releaseWeight"].as_i64().unwrap_or(i64::MAX),
             std::cmp::Reverse(c.seeders),
         )
     });
 }
 
+/// Palavras do nome de uma versão, minúsculas, com o hífen dentro
+/// ("Multi-Subs", "PT-BR", "WEB-DL").
+fn title_tokens(title: &str) -> impl Iterator<Item = String> + '_ {
+    title.split(|c: char| !(c.is_alphanumeric() || c == '-')).filter(|t| !t.is_empty()).map(str::to_lowercase)
+}
+
+/// O nome sugere legenda em português (heurística: só ordena, nunca barra).
+fn subs_hint(title: &str) -> bool {
+    const HINTS: [&str; 6] = ["multi", "multi-subs", "multi-sub", "pt-br", "legendado", "legenda"];
+    title_tokens(title).any(|t| HINTS.contains(&t.as_str()))
+}
+
+/// WEB-DL de serviço de streaming (AMZN, NF, DSNP…): costuma trazer legendas
+/// e ter legenda casada no Bazarr; só desempate, nunca barra.
+fn streaming_web(title: &str) -> bool {
+    const SERVICES: [&str; 11] = ["amzn", "nf", "dsnp", "max", "hmax", "atvp", "pcok", "hulu", "pmtp", "cr", "stan"];
+    let tokens: Vec<String> = title_tokens(title).collect();
+    tokens.iter().any(|t| SERVICES.contains(&t.as_str())) && tokens.iter().any(|t| t.starts_with("web"))
+}
+
 impl Candidate {
     /// áudio em português, como o Radarr/Sonarr entenderam o nome
     pub fn portuguese(&self) -> bool {
         self.languages.iter().any(|l| l.starts_with("Portuguese"))
+    }
+
+    /// Sinal de legenda em português: as faixas reais (Anime Tosho, `ptSubs`
+    /// de `rate`) valem mais que o nome; sem elas, o nome (`subs_hint`).
+    fn portuguese_subs_hint(&self) -> bool {
+        self.raw["ptSubs"].as_bool().unwrap_or_else(|| subs_hint(&self.title))
     }
 }
 
@@ -696,6 +746,8 @@ fn rate(r: &Value, title: &str, info: &Value, parsed: &Value, unknown: bool, pro
         }
         languages = json!(t.arr_languages());
     }
+    // legenda PT pelas faixas reais (null sem elas): a ordem do "assistir" usa
+    let pt_subs = tracks.map(Tracks::portuguese_subs);
     let score: i64 = items.iter().filter(|f| f["format"].as_i64().is_some_and(|id| formats.contains(&id))).filter_map(|f| f["score"].as_i64()).sum();
     let min = profile["minFormatScore"].as_i64().unwrap_or(0);
     let mut reasons: Vec<String> = vec![];
@@ -713,7 +765,7 @@ fn rate(r: &Value, title: &str, info: &Value, parsed: &Value, unknown: bool, pro
         "guid": r["guid"], "title": title, "size": r["size"], "seeders": r["seeders"], "protocol": "torrent", "indexer": r["indexer"],
         "magnetUrl": magnet, "downloadUrl": download,
         "rejected": !reasons.is_empty(), "rejections": reasons,
-        "languages": languages, "quality": info["quality"], "customFormatScore": score,
+        "languages": languages, "quality": info["quality"], "customFormatScore": score, "ptSubs": pt_subs,
         // menor = melhor: pontuação dos formatos, depois a qualidade
         "releaseWeight": -(score * 100 + rank.unwrap_or(0) as i64),
     })
@@ -933,7 +985,7 @@ impl Streamer {
                         Err(_) => "tempo esgotado".into(),
                     };
                     warn!("{}: sem ffprobe ({why}), tocando direto", job.info.title);
-                    MediaInfo { duration: None, video: None, audio: None, mode: Mode::Direct, height: None, audios: vec![], subs: vec![] }
+                    MediaInfo { duration: None, video: None, audio: None, mode: Mode::Direct, height: None, audios: vec![], subs: vec![], probe_failed: true }
                 }
             };
             info!("{}: {:?} (vídeo {:?}, áudio {:?})", job.info.title, media.mode, media.video, media.audio);
@@ -1166,7 +1218,7 @@ fn classify(probe: &Value, file_name: &str) -> MediaInfo {
             channels: s["channels"].as_u64().unwrap_or(0) as u32,
         })
         .collect();
-    MediaInfo { duration, video, audio, mode, height, audios, subs }
+    MediaInfo { duration, video, audio, mode, height, audios, subs, probe_failed: false }
 }
 
 impl Orchestrator {
@@ -1345,6 +1397,8 @@ impl Orchestrator {
         // uma vez (português sempre, mesmo devagar)
         let mut dht_done = guid.is_some() || self.cfg.bitmagnet.is_none();
         let mut queue: std::collections::VecDeque<Candidate> = picks.into();
+        // versões trocadas por não ter português (legenda nem dublagem)
+        let mut switches = 0;
         loop {
             let Some(pick) = queue.pop_front() else {
                 if !dht_done && !dead.is_empty() {
@@ -1385,14 +1439,23 @@ impl Orchestrator {
             // a última que sobrou tem o tempo todo: português mesmo que demore (um
             // torrent pouco semeado pode levar mais de 40 s para achar alguém)
             let this_try = if queue.is_empty() { left } else { per_try.min(left) };
-            match self.start_torrent(kind, id, target.clone(), pick.title.clone(), source, folder, true, replaces.clone(), vec![], this_try, !pick.portuguese()).await {
-                Err(e) if e.root_cause().is::<tokio::time::error::Elapsed>() => {
-                    warn!("{}: {} não achou fontes; tentando a próxima versão", target.title, pick.title);
-                    dead.push(pick);
-                    last_err = Some(e);
-                }
-                started => return started,
+            let started = self.start_torrent(kind, id, target.clone(), pick.title.clone(), source, folder, true, replaces.clone(), vec![], this_try, !pick.portuguese()).await;
+            if let Err(e) = &started
+                && e.root_cause().is::<tokio::time::error::Elapsed>()
+            {
+                warn!("{}: {} não achou fontes; tentando a próxima versão", target.title, pick.title);
+                dead.push(pick);
+                last_err = started.err();
+                continue;
             }
+            // sem dublagem: confirmado que não há português (legenda nem
+            // dublagem avulsa) e havendo outra aprovada, troca de versão
+            let can_switch = matches!(started, Ok(Started::Ready)) && !pick.portuguese() && !queue.is_empty() && switches < MAX_SUB_SWITCHES;
+            if !can_switch || !self.drop_if_no_portuguese(kind, id).await {
+                return started;
+            }
+            switches += 1;
+            deadline = Instant::now() + ADD_TIMEOUT;
         }
         // nenhuma aprovada respondeu: a página oferece as outras (o legendado,
         // quando não há português vivo), dizendo quais não tinham fontes
@@ -1470,7 +1533,29 @@ impl Orchestrator {
         self.qbit.remove_keep_files(&hash).await?;
         info!("assistir agora: {} — assumindo o download do qBittorrent ({:.0}%, {})", target.title, t.progress * 100.0, t.name);
         let remonitor = if kind == Kind::Movie { vec![] } else { episodes };
-        self.start_torrent(kind, id, target, t.name, source, folder, false, None, remonitor, ADD_TIMEOUT, false).await.map(Some)
+        // o mesmo critério do "assistir": sem português no nome, exige legenda
+        // PT (Bazarr) antes de dar por pronto. Não troca de versão: cancelar
+        // apagaria o download que a pessoa pediu pelo "Baixar"
+        let foreign = queue_foreign_audio(item);
+        self.start_torrent(kind, id, target, t.name, source, folder, false, None, remonitor, ADD_TIMEOUT, foreign).await.map(Some)
+    }
+
+    /// "Assistir" de uma versão sem dublagem: confirmado que ela não tem
+    /// legenda em português (nem no torrent, nem embutida em texto) e que a
+    /// busca de dublagem avulsa terminou sem achar, cancela o download
+    /// (torrent, dados e pasta saem do librqbit e do disco) para a próxima
+    /// versão aprovada. "Não sei" (sonda falhou, busca ainda rodando) mantém.
+    async fn drop_if_no_portuguese(&self, kind: Kind, id: i64) -> bool {
+        let Ok(streamer) = self.streamer() else { return false };
+        let Some(job) = streamer.job(kind, id).await else { return false };
+        let gate = await_sub_gate(&job).await;
+        info!("{}: português de {} — {gate:?}", job.info.title, job.info.release);
+        if gate != Gate::NoPortuguese {
+            return false;
+        }
+        warn!("{}: {} não tem legenda em português nem dublagem; tentando a próxima versão", job.info.title, job.info.release);
+        streamer.cancel(&job).await;
+        true
     }
 
     /// Põe o torrent no librqbit (arquivos em `folder`, que já podem ter parte
@@ -1567,10 +1652,16 @@ impl Orchestrator {
         // o vídeo não é dublado: a dublagem avulsa é buscada e baixada à
         // parte, sem travar nem esperar o vídeo (decisão já tomada: as duas
         // buscas correm independentes)
-        if foreign_audio {
+        // num download assumido (`pack_select` falso) não: juntar apagaria a
+        // pasta do download, que pode ser um pacote inteiro
+        if foreign_audio && pack_select {
             job.set_dub(crate::dubsync::DubSync::SearchingDub);
             let (orch, j) = (self.clone(), job.clone());
-            let chase = tokio::spawn(async move { orch.chase_dub(&j, episode).await });
+            let chase = tokio::spawn(async move {
+                let found = orch.chase_dub(&j, episode).await;
+                j.set_dub_found(matches!(found, DubChase::Found(_)));
+                found
+            });
             job.set_dub_chase(chase);
         }
         streamer.jobs.lock().await.insert((kind, id), job.clone());
@@ -1945,7 +2036,7 @@ impl Orchestrator {
                 return Ok(());
             }
         }
-        bail!("legenda em português não apareceu em {} min depois da busca no Bazarr", SUBTITLE_WAIT_TIMEOUT.as_secs() / 60)
+        bail!("sem legenda em português: não apareceu em {} min depois da busca no Bazarr", SUBTITLE_WAIT_TIMEOUT.as_secs() / 60)
     }
 
     /// Depois de uma troca: o torrent que semeava o arquivo antigo sai do
@@ -2521,6 +2612,75 @@ async fn wait_media(job: &Job) {
     }
 }
 
+/// Legenda em português embutida (texto; PGS/VobSub não contam: o player é
+/// do navegador). Sonda que falhou ou ainda não respondeu é "não sei", nunca
+/// "não tem".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PtSub {
+    Yes,
+    No,
+    Unknown,
+}
+
+fn embedded_portuguese(media: Option<&MediaInfo>) -> PtSub {
+    let Some(m) = media.filter(|m| !m.probe_failed) else { return PtSub::Unknown };
+    let pt = m.subs.iter().any(|(i, lang, title)| embedded_sub(*i, lang, title).lang.starts_with("pt"));
+    if pt { PtSub::Yes } else { PtSub::No }
+}
+
+/// Legenda do torrent em português, pelo nome: o resto depois do nome do
+/// vídeo ("Video.pt-BR.srt"), o nome sem o número ("Subs/2_Portuguese.srt")
+/// ou a última parte ("Show.S01E02.por.srt").
+fn torrent_sub_is_pt(sub: &Path, video: &Path) -> bool {
+    let stem = sub.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+    let video_stem = video.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+    let after_video = stem.strip_prefix(video_stem).filter(|_| !video_stem.is_empty()).map(|r| r.trim_start_matches(['.', '_', '-', ' ']));
+    let numbered = stem.trim_start_matches(|c: char| c.is_ascii_digit() || c == '_' || c == '.' || c == ' ');
+    let last = stem.rsplit('.').next();
+    [after_video, Some(numbered), last].into_iter().flatten().any(|t| matches!(crate::subs::language(t).1.as_str(), "pt" | "pt-BR"))
+}
+
+/// O que se sabe do português de uma versão sem dublagem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    /// legenda PT no torrent, embutida em texto, ou dublagem avulsa achada
+    Portuguese,
+    /// confirmado: sem legenda PT embutida e a busca de dublagem não achou
+    NoPortuguese,
+    /// sonda falhou/atrasou ou a busca de dublagem ainda roda
+    Undecided,
+}
+
+fn sub_gate(torrent_pt: bool, embedded: PtSub, dub_found: Option<bool>) -> Gate {
+    if torrent_pt || embedded == PtSub::Yes || dub_found == Some(true) {
+        return Gate::Portuguese;
+    }
+    if embedded == PtSub::No && dub_found == Some(false) {
+        return Gate::NoPortuguese;
+    }
+    Gate::Undecided
+}
+
+/// Espera (até SUB_GATE_WAIT) a sonda e a busca de dublagem decidirem; sem
+/// decisão no prazo, fica "não sei".
+async fn await_sub_gate(job: &Job) -> Gate {
+    let torrent_pt = job.info.subs.iter().any(|p| torrent_sub_is_pt(p, &job.info.host_file));
+    let deadline = Instant::now() + SUB_GATE_WAIT;
+    loop {
+        let gate = sub_gate(torrent_pt, embedded_portuguese(job.media().as_ref()), job.dub_found());
+        if gate != Gate::Undecided || Instant::now() >= deadline {
+            return gate;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// Download assumido do qBittorrent sem português entre os idiomas que o
+/// Radarr/Sonarr leram no nome (item da fila).
+fn queue_foreign_audio(item: &Value) -> bool {
+    !item["languages"].as_array().into_iter().flatten().any(|l| l["name"].as_str().is_some_and(|n| n.starts_with("Portuguese")))
+}
+
 /// Tira do librqbit e apaga a dublagem avulsa baixada (não afeta a que veio
 /// do cache de `dubcache.rs`, que não tem torrent nem pasta próprios).
 async fn discard_chased_dub(streamer: &Streamer, dub: &ChasedDub) {
@@ -2879,7 +3039,7 @@ mod tests {
     }
 
     fn with_embedded(job: &Job, subs: Vec<(usize, String, String)>) {
-        *job.media.lock().unwrap() = Some(MediaInfo { duration: None, video: None, audio: None, mode: Mode::Direct, height: None, audios: vec![], subs });
+        *job.media.lock().unwrap() = Some(MediaInfo { duration: None, video: None, audio: None, mode: Mode::Direct, height: None, audios: vec![], subs, probe_failed: false });
     }
 
     #[test]
@@ -3167,6 +3327,75 @@ mod tests {
         assert!(is_this_episode(&r(1, &[4, 5]), 1, 5));
         assert!(!is_this_episode(&r(1, &[6]), 1, 5));
         assert!(!is_this_episode(&r(2, &[5]), 1, 5));
+    }
+
+    #[test]
+    fn failed_probe_is_unknown_not_missing() {
+        let media = |subs: Vec<(usize, String, String)>, probe_failed: bool| MediaInfo { duration: None, video: None, audio: None, mode: Mode::Direct, height: None, audios: vec![], subs, probe_failed };
+        // sonda ainda rodando ou que falhou/estourou: "não sei"
+        assert_eq!(embedded_portuguese(None), PtSub::Unknown);
+        assert_eq!(embedded_portuguese(Some(&media(vec![], true))), PtSub::Unknown);
+        // sonda que respondeu: sem PT em texto = não tem
+        assert_eq!(embedded_portuguese(Some(&media(vec![(0, "eng".into(), String::new())], false))), PtSub::No);
+        assert_eq!(embedded_portuguese(Some(&media(vec![(2, "por".into(), "Brazil".into())], false))), PtSub::Yes);
+        // PGS em português não entra em `subs` (só TEXT_CODECS): não conta
+        let pgs = json!({ "streams": [{ "codec_type": "subtitle", "codec_name": "hdmv_pgs_subtitle", "tags": { "language": "por" } }] });
+        assert_eq!(embedded_portuguese(Some(&classify(&pgs, "f.mkv"))), PtSub::No);
+    }
+
+    #[test]
+    fn portuguese_gate_switches_only_when_confirmed() {
+        use Gate::*;
+        // legenda no torrent, embutida ou dublagem achada: segue sem Bazarr
+        assert_eq!(sub_gate(true, PtSub::No, Some(false)), Portuguese);
+        assert_eq!(sub_gate(false, PtSub::Yes, None), Portuguese);
+        assert_eq!(sub_gate(false, PtSub::Unknown, Some(true)), Portuguese);
+        // só troca com as duas respostas negativas
+        assert_eq!(sub_gate(false, PtSub::No, Some(false)), NoPortuguese);
+        // sonda que falhou nunca rejeita; busca de dublagem rodando também não
+        assert_eq!(sub_gate(false, PtSub::Unknown, Some(false)), Undecided);
+        assert_eq!(sub_gate(false, PtSub::No, None), Undecided);
+    }
+
+    #[test]
+    fn portuguese_subtitle_files_in_the_torrent() {
+        let video = Path::new("/d/S/Show.S01E02.1080p.mkv");
+        assert!(torrent_sub_is_pt(Path::new("/d/S/Show.S01E02.1080p.pt-BR.srt"), video));
+        assert!(torrent_sub_is_pt(Path::new("/d/S/Subs/2_Portuguese.srt"), video));
+        assert!(torrent_sub_is_pt(Path::new("/d/S/Show.S01E02.por.srt"), video));
+        assert!(!torrent_sub_is_pt(Path::new("/d/S/Subs/3_English.srt"), video));
+        assert!(!torrent_sub_is_pt(Path::new("/d/S/Show.S01E02.1080p.en.srt"), video));
+    }
+
+    #[test]
+    fn adopted_download_without_portuguese_needs_the_subtitle() {
+        // item da fila do Sonarr: idiomas lidos no nome
+        assert!(queue_foreign_audio(&json!({ "languages": [{ "name": "English" }] })));
+        assert!(queue_foreign_audio(&json!({})));
+        assert!(!queue_foreign_audio(&json!({ "languages": [{ "name": "Portuguese (Brazil)" }, { "name": "English" }] })));
+    }
+
+    #[test]
+    fn portuguese_subtitle_and_streaming_web_come_first() {
+        let rel = |title: &str| json!({ "protocol": "torrent", "guid": title, "title": title, "size": 1, "seeders": 50, "rejected": false, "releaseWeight": 1, "languages": [{ "name": "English" }] });
+        let order = |l: Vec<Candidate>| l.into_iter().map(|c| c.title).collect::<Vec<_>>();
+        let hdtv = "High.Potential.S01E01.720p.HDTV.x264-SYNCOPY[EZTVx.to]";
+        let amzn = "High Potential S01E01 Pilot 1080p AMZN WEB-DL DDP5 1 H 264-FLUX";
+        let dsnp = "High Potential S01E01 1080p DSNP WEB-DL DDP5 1 H 264-NTb";
+        // WEB-DL de streaming antes do HDTV (empate no resto)
+        assert_eq!(order(candidates(vec![rel(hdtv), rel(amzn), rel(dsnp)])), [amzn, dsnp, hdtv]);
+        assert!(streaming_web(amzn) && streaming_web(dsnp) && !streaming_web(hdtv));
+        // sinal de legenda PT no nome vem antes de tocar direto e do streaming
+        let multi = "Lazarus S01E13 1080p WEB-DL MULTi x265 (Multi-Audio, Multi-Subs)";
+        assert_eq!(order(candidates(vec![rel(amzn), rel(multi)])), [multi, amzn]);
+        // as faixas do Anime Tosho mandam: "Multi-Subs" sem PT perde o sinal
+        let mut no_pt = rel(multi);
+        no_pt["ptSubs"] = json!(false);
+        assert_eq!(order(candidates(vec![no_pt, rel(amzn)])), [amzn, multi]);
+        for t in ["Show S01E01 PT-BR", "Show S01E01 Legendado", "Show S01E01 Multi-Sub"] {
+            assert!(subs_hint(t), "{t}");
+        }
+        assert!(!subs_hint(hdtv));
     }
 
     #[test]

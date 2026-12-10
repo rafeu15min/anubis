@@ -49,9 +49,14 @@ pub struct DubCache {
     state: Mutex<Option<HashMap<String, CachedDub>>>,
 }
 
+/// Pasta dos áudios guardados (montada também no container do ffmpeg, `mux.rs: media_tool`).
+pub(crate) fn cache_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join(AUDIO_DIR)
+}
+
 /// Onde o áudio de `key` ("movie:123"/"episode:456") fica no disco.
 fn audio_path(state_dir: &Path, key: &str) -> PathBuf {
-    state_dir.join(AUDIO_DIR).join(format!("{}.m4a", key.replace(':', "_")))
+    cache_dir(state_dir).join(format!("{}.m4a", key.replace(':', "_")))
 }
 
 impl Orchestrator {

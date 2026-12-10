@@ -397,6 +397,11 @@ impl Orchestrator {
         for m in &self.cfg.paths {
             cmd.args(["-v", &format!("{}:{}", m.to, m.from)]);
         }
+        // o cache de dublagem (fora dos [[paths]]) entra no mesmo caminho; criado
+        // aqui, com o nosso uid, para o docker não criá-lo como root
+        let cache = crate::dubcache::cache_dir(&self.streamer()?.state_dir);
+        std::fs::create_dir_all(&cache).with_context(|| format!("criando {}", cache.display()))?;
+        cmd.args(["-v", &format!("{0}:{0}", cache.display())]);
         if let Some(n) = name {
             let _ = Command::new("docker").args(["rm", "-f", n]).stdout(Stdio::null()).stderr(Stdio::null()).status().await;
             cmd.args(["--name", n]);
@@ -407,10 +412,11 @@ impl Orchestrator {
 
     /// Caminho como o ffmpeg o enxerga.
     pub(crate) fn tool_path(&self, host: &Path) -> Result<String> {
-        if self.streamer()?.transcode.container.is_none() {
+        let streamer = self.streamer()?;
+        if streamer.transcode.container.is_none() {
             return Ok(host.to_string_lossy().into_owned());
         }
-        self.cfg.container_path(host).with_context(|| format!("{} está fora dos [[paths]]", host.display()))
+        container_tool_path(&self.cfg, &crate::dubcache::cache_dir(&streamer.state_dir), host)
     }
 
     pub(crate) async fn probe_file(&self, file: &Path) -> Result<Probed> {
@@ -963,9 +969,57 @@ async fn run(orch: Arc<Orchestrator>, job: Arc<MuxJob>) {
     }
 }
 
+/// Caminho no container do ffmpeg (`media_tool`): o cache de dublagem é
+/// montado no mesmo caminho do host; o resto, pelos [[paths]].
+fn container_tool_path(cfg: &crate::config::Config, cache: &Path, host: &Path) -> Result<String> {
+    if host.starts_with(cache) {
+        return Ok(host.to_string_lossy().into_owned());
+    }
+    cfg.container_path(host).with_context(|| format!("{} está fora dos [[paths]]", host.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ffmpeg_container_sees_dub_cache_and_paths() {
+        let cfg: crate::config::Config = toml::from_str(
+            r#"
+            [server]
+            listen = "127.0.0.1:0"
+            [storage]
+            path = "/"
+            start_percent = 85.0
+            stop_percent = 75.0
+            min_age_days = 7
+            interval_minutes = 30
+            dry_run = true
+            [qbittorrent]
+            url = "http://x"
+            username = "admin"
+            password_file = "/dev/null"
+            [jellyfin]
+            url = "http://x"
+            api_key = "k"
+            media_path = "/media"
+            host_media_path = "/mnt/raid0/anubis/media"
+            [[paths]]
+            from = "/data"
+            to = "/mnt/raid0/anubis"
+        "#,
+        )
+        .unwrap();
+        let cache = Path::new("/var/lib/anubis/dublagens");
+        let tool = |p: &str| container_tool_path(&cfg, cache, Path::new(p));
+        // dentro do cache: o mesmo caminho (montado igual no container)
+        assert_eq!(tool("/var/lib/anubis/dublagens/episode_2843.m4a").unwrap(), "/var/lib/anubis/dublagens/episode_2843.m4a");
+        // dentro dos [[paths]]: traduzido
+        assert_eq!(tool("/mnt/raid0/anubis/media/a.mkv").unwrap(), "/data/media/a.mkv");
+        // fora dos dois (inclusive um vizinho do cache com o mesmo prefixo): erro
+        assert!(tool("/var/lib/anubis/pedidos.json").unwrap_err().to_string().contains("fora dos [[paths]]"));
+        assert!(tool("/var/lib/anubis/dublagens2/x.m4a").is_err());
+    }
 
     fn pcm(path: &str) -> Vec<i16> {
         std::fs::read(path).unwrap().chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect()

@@ -73,7 +73,10 @@ const TRY_TIMEOUT: Duration = Duration::from_secs(40);
 const DUB_CHASE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// espaço entre cada checagem, no disco, da legenda em português que o
 /// Bazarr está buscando (sem rede nova: só olha o que já apareceu)
-const SUBTITLE_POLL_PAUSE: Duration = Duration::from_secs(60);
+const SUBTITLE_POLL_PAUSE: Duration = Duration::from_secs(10);
+/// quanto esperar o ffprobe (`Streamer::probe`, que desiste em 120 s) dizer
+/// as legendas embutidas antes da primeira checagem
+const PROBE_WAIT: Duration = Duration::from_secs(120);
 /// tempo máximo esperando a legenda em português aparecer depois da busca
 /// no Bazarr; passado isso, falha — nunca libera o vídeo em inglês sem
 /// legenda em português no disco
@@ -129,6 +132,10 @@ pub struct JobInfo {
     /// sem ela, exige legenda em português antes de liberar o vídeo
     #[serde(default)]
     foreign_audio: bool,
+    /// falha definitiva (ex.: legenda em português não apareceu): gravada
+    /// para um reinício não repetir importação, busca e espera
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failure: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -184,12 +191,15 @@ pub struct Job {
     /// busca (em paralelo ao vídeo) de uma dublagem avulsa pra juntar na
     /// hora; `None` = candidato já em português, nada a buscar
     dub_chase: StdMutex<Option<tokio::task::JoinHandle<DubChase>>>,
+    /// motivo da falha definitiva (vai para `pedidos.json`, ver `give_up`)
+    gave_up: StdMutex<Option<String>>,
 }
 
 impl Job {
     fn new(info: JobInfo, handle: Option<Arc<ManagedTorrent>>) -> Arc<Self> {
         Arc::new(Self {
-            phase: StdMutex::new((info.phase, None)),
+            phase: StdMutex::new((info.phase, info.failure.clone())),
+            gave_up: StdMutex::new(info.failure.clone()),
             info,
             handle: StdMutex::new(handle),
             last_access: StdMutex::new(Instant::now()),
@@ -238,7 +248,16 @@ impl Job {
         self.dub_chase.lock().unwrap().take()
     }
     fn snapshot(&self) -> JobInfo {
-        JobInfo { phase: self.phase().0, ..self.info.clone() }
+        JobInfo { phase: self.phase().0, failure: self.gave_up(), ..self.info.clone() }
+    }
+    /// Falha definitiva: o pedido fica `failed` com o motivo e, gravado, não
+    /// é retomado depois de um reinício (ver `finish`).
+    fn give_up(&self, why: String) {
+        *self.phase.lock().unwrap() = (Phase::Failed, Some(why.clone()));
+        *self.gave_up.lock().unwrap() = Some(why);
+    }
+    fn gave_up(&self) -> Option<String> {
+        self.gave_up.lock().unwrap().clone()
     }
 }
 
@@ -1018,7 +1037,7 @@ impl Streamer {
     /// Legendas disponíveis: arquivos ao lado do vídeo e, com o arquivo
     /// completo, as embutidas (extraí-las lê o vídeo inteiro).
     pub fn subtitles(&self, job: &Job) -> Vec<crate::subs::Sub> {
-        use crate::subs::{Sub, SubSource, external, language};
+        use crate::subs::{Sub, SubSource, external};
         let complete = job.handle().is_none() || job.phase().0 != Phase::Downloading;
         let ready = job.subs_ready.lock().unwrap().clone();
         let usable = |p: &PathBuf| complete || ready.contains(p) || !job.info.subs.contains(p);
@@ -1028,25 +1047,10 @@ impl Streamer {
             if out.iter().any(|s| matches!(&s.source, SubSource::File(q) if q == p)) {
                 continue;
             }
-            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-            let (label, lang) = language(stem.trim_start_matches(|c: char| c.is_ascii_digit() || c == '_' || c == '.' || c == ' '));
-            out.push(Sub { label, lang, source: SubSource::File(p.clone()) });
+            out.push(folder_sub(p));
         }
         if complete && let Some(m) = job.media() {
-            for (i, lang, title) in m.subs {
-                // o título costuma dizer mais que a tag ("Portuguese (Brazil) [SDH]")
-                let t = title.to_lowercase();
-                let tag = if t.contains("brazil") || t.contains("brasil") { "pt-BR".to_owned() } else { lang.clone() };
-                let (mut label, code) = language(&tag);
-                if t.contains("sdh") && !label.contains("SDH") {
-                    label.push_str(" (SDH)");
-                } else if t.contains("forced") || t.contains("forçad") {
-                    label.push_str(" (forçada)");
-                } else if !title.is_empty() && !t.contains("portug") && !t.contains("english") {
-                    label = format!("{label} — {title}");
-                }
-                out.push(Sub { label: format!("{label} (embutida)"), lang: code, source: SubSource::Embedded(i) });
-            }
+            out.extend(m.subs.iter().map(|(i, lang, title)| embedded_sub(*i, lang, title)));
         }
         out
     }
@@ -1097,6 +1101,32 @@ impl Streamer {
             _ => bail!("legenda não encontrada"),
         }
     }
+}
+
+/// Legenda de uma pasta Subs/ do torrent: o idioma vem do nome sem o número
+/// da frente ("2_Portuguese.srt").
+fn folder_sub(p: &Path) -> crate::subs::Sub {
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+    let (label, lang) = crate::subs::language(stem.trim_start_matches(|c: char| c.is_ascii_digit() || c == '_' || c == '.' || c == ' '));
+    crate::subs::Sub { label, lang, source: crate::subs::SubSource::File(p.to_path_buf()) }
+}
+
+/// Faixa de legenda embutida `i` (tag de idioma e título do ffprobe) → rótulo
+/// e idioma; a mesma classificação vale para o player e para a checagem da
+/// legenda em português (`has_portuguese_subtitle`).
+fn embedded_sub(i: usize, lang: &str, title: &str) -> crate::subs::Sub {
+    // o título costuma dizer mais que a tag ("Portuguese (Brazil) [SDH]")
+    let t = title.to_lowercase();
+    let tag = if t.contains("brazil") || t.contains("brasil") { "pt-BR" } else { lang };
+    let (mut label, code) = crate::subs::language(tag);
+    if t.contains("sdh") && !label.contains("SDH") {
+        label.push_str(" (SDH)");
+    } else if t.contains("forced") || t.contains("forçad") {
+        label.push_str(" (forçada)");
+    } else if !title.is_empty() && !t.contains("portug") && !t.contains("english") {
+        label = format!("{label} — {title}");
+    }
+    crate::subs::Sub { label: format!("{label} (embutida)"), lang: code, source: crate::subs::SubSource::Embedded(i) }
 }
 
 /// Decide, pelo que o ffprobe viu, como o navegador vai tocar.
@@ -1154,6 +1184,8 @@ impl Orchestrator {
             let Some(hash) = info.info_hash.clone() else { continue };
             let handle = match streamer.find_handle(&hash) {
                 Some(h) => h,
+                // falha definitiva sem torrent no librqbit: não baixa de novo
+                None if info.failure.is_some() => continue,
                 None => match self.add_source(&info).await {
                     Ok(h) => h,
                     Err(e) => {
@@ -1280,6 +1312,7 @@ impl Orchestrator {
                     subs: vec![],
                     remonitor: vec![],
                     foreign_audio: false,
+                    failure: None,
                 },
                 None,
             );
@@ -1509,6 +1542,7 @@ impl Orchestrator {
                 subs: sub_files.iter().map(|(_, r)| job_folder.join(r)).collect(),
                 remonitor,
                 foreign_audio,
+                failure: None,
             },
             Some(handle.clone()),
         );
@@ -1556,15 +1590,7 @@ impl Orchestrator {
         if job.handle().is_some() {
             return Ok(vec![]);
         }
-        let file = match job.info.kind {
-            Kind::Movie => self.radarr.as_ref().context("Radarr não configurado")?.movie(job.info.arr_id).await?["movieFile"].clone(),
-            _ => {
-                let sonarr = self.sonarr.as_ref().context("Sonarr não configurado")?;
-                let ep = sonarr.episode(job.info.arr_id).await?;
-                sonarr.episode_file(ep["episodeFileId"].as_i64().unwrap_or(0)).await?
-            }
-        };
-        let lib = Library::from(&file)?;
+        let lib = Library::from(&self.library_file(job.info.kind, job.info.arr_id).await?)?;
         let (arr, name) = match job.info.kind {
             Kind::Movie => (self.radarr.as_ref(), self.cfg.radarr.as_ref().map(|c| c.quality_profile.clone())),
             _ => (self.sonarr.as_ref(), self.cfg.sonarr.as_ref().map(|c| c.quality_profile.clone())),
@@ -1881,12 +1907,33 @@ impl Orchestrator {
         }
     }
 
+    /// O arquivo atual do item no Radarr (movieFile) ou no Sonarr (episodefile).
+    async fn library_file(&self, kind: Kind, arr_id: i64) -> Result<Value> {
+        if kind == Kind::Movie {
+            return Ok(self.radarr.as_ref().context("Radarr não configurado")?.movie(arr_id).await?["movieFile"].clone());
+        }
+        let sonarr = self.sonarr.as_ref().context("Sonarr não configurado")?;
+        let ep = sonarr.episode(arr_id).await?;
+        sonarr.episode_file(ep["episodeFileId"].as_i64().unwrap_or(0)).await
+    }
+
+    /// Onde o arquivo importado deste pedido ficou na biblioteca (no host) —
+    /// é ao lado dele que o Bazarr grava a legenda.
+    async fn library_host_file(&self, info: &JobInfo) -> Result<PathBuf> {
+        let file = self.library_file(info.kind, info.arr_id).await?;
+        Ok(self.cfg.host_path(file["path"].as_str().context("arquivo da biblioteca sem caminho")?))
+    }
+
     /// Garante legenda em português antes de um vídeo sem dublagem ficar
-    /// "pronto pra assistir": sem ela já no disco, dispara uma única busca no
-    /// Bazarr e espera aparecer (relendo `crate::subs::external`, sem rede
-    /// nova) — nunca libera o inglês sem legenda em português.
+    /// "pronto pra assistir": confere na hora (externas do download e da
+    /// biblioteca, pasta Subs do torrent, embutidas); sem ela, dispara uma
+    /// única busca no Bazarr e reconfere o disco a cada SUBTITLE_POLL_PAUSE,
+    /// sem rede nova — nunca libera o inglês sem legenda em português.
     async fn ensure_portuguese_subtitle(&self, job: &Arc<Job>) -> Result<()> {
-        if has_portuguese_subtitle(job) {
+        self.streamer()?.probe(job);
+        let library = self.library_host_file(&job.info).await.inspect_err(|e| warn!("{}: arquivo da biblioteca não achado ({e:#}); confiro só o download", job.info.title)).ok();
+        wait_media(job).await;
+        if has_portuguese_subtitle(job, library.as_deref()) {
             return Ok(());
         }
         job.set_dub(crate::dubsync::DubSync::SearchingSubtitle);
@@ -1894,7 +1941,7 @@ impl Orchestrator {
         let deadline = Instant::now() + SUBTITLE_WAIT_TIMEOUT;
         while Instant::now() < deadline {
             tokio::time::sleep(SUBTITLE_POLL_PAUSE).await;
-            if has_portuguese_subtitle(job) {
+            if has_portuguese_subtitle(job, library.as_deref()) {
                 return Ok(());
             }
         }
@@ -2394,6 +2441,11 @@ fn better_than(lib: &Library, list: &[Candidate], profile: &Value) -> Vec<Candid
 /// torrent ao qBittorrent. Continua de onde parou depois de um reinício.
 async fn finish(orch: Arc<Orchestrator>, job: Arc<Job>) {
     let Some(h) = job.handle() else { return };
+    // falha definitiva gravada: não repete importação, busca nem espera
+    if let Some(why) = job.gave_up() {
+        info!("{}: falhou antes ({why}); não retomo", job.info.title);
+        return;
+    }
     let set = |p: Phase, msg: Option<String>| {
         *job.phase.lock().unwrap() = (p, msg);
     };
@@ -2434,7 +2486,10 @@ async fn finish(orch: Arc<Orchestrator>, job: Arc<Job>) {
             && let Err(e) = orch.ensure_portuguese_subtitle(&job).await
         {
             warn!("{}: {e:#}", job.info.title);
-            set(Phase::Failed, Some(format!("{e:#}")));
+            job.give_up(format!("{e:#}"));
+            if let Ok(s) = orch.streamer() {
+                s.save().await;
+            }
             return;
         }
         set(Phase::Done, None);
@@ -2448,10 +2503,22 @@ async fn finish(orch: Arc<Orchestrator>, job: Arc<Job>) {
     }
 }
 
-/// Verdade quando já há, no disco, uma legenda externa em português para o
-/// vídeo deste pedido (`crate::subs::external`, sem rede).
-fn has_portuguese_subtitle(job: &Job) -> bool {
-    crate::subs::external(&job.info.host_file).iter().any(|s| s.lang.starts_with("pt"))
+/// Verdade quando já há legenda em português para este pedido, sem rede:
+/// externa ao lado do download ou do arquivo da `library` (onde o Bazarr
+/// grava), da pasta Subs do torrent ou embutida no vídeo (do ffprobe).
+fn has_portuguese_subtitle(job: &Job, library: Option<&Path>) -> bool {
+    let external = crate::subs::external(&job.info.host_file).into_iter().chain(library.map(crate::subs::external).unwrap_or_default());
+    let folder = job.info.subs.iter().filter(|p| p.is_file()).map(|p| folder_sub(p));
+    let embedded = job.media().map(|m| m.subs).unwrap_or_default().into_iter().map(|(i, lang, title)| embedded_sub(i, &lang, &title));
+    external.chain(folder).chain(embedded).any(|s| s.lang.starts_with("pt"))
+}
+
+/// Espera o ffprobe dizer o formato (e as legendas embutidas), até PROBE_WAIT.
+async fn wait_media(job: &Job) {
+    let deadline = Instant::now() + PROBE_WAIT;
+    while job.media().is_none() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 /// Tira do librqbit e apaga a dublagem avulsa baixada (não afeta a que veio
@@ -2773,6 +2840,111 @@ mod tests {
         assert_eq!(torrent_root(&["Filme (2026)/Filme.mkv", "Filme (2026)/Subs/pt.srt"]), Some("Filme (2026)"));
         assert_eq!(torrent_root(&["Filme.2026.mkv"]), None);
         assert_eq!(torrent_root(&["A/x.mkv", "B/y.mkv"]), None);
+    }
+
+    /// Pedido de teste: vídeo baixado em `host_file`, sem torrent.
+    fn test_job(host_file: PathBuf, subs: Vec<PathBuf>) -> Arc<Job> {
+        let info = JobInfo {
+            kind: Kind::Episode,
+            id: 1,
+            title: "Teste".into(),
+            release: "r".into(),
+            arr_id: 1,
+            series_id: Some(1),
+            file_id: 0,
+            file_len: 0,
+            file_name: "v.mkv".into(),
+            folder: host_file.parent().unwrap().to_path_buf(),
+            host_file,
+            info_hash: None,
+            magnet: None,
+            torrent_file: None,
+            only_file: false,
+            next: None,
+            phase: Phase::Importing,
+            replaces: None,
+            subs,
+            remonitor: vec![],
+            foreign_audio: true,
+            failure: None,
+        };
+        Job::new(info, None)
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("anubis-stream-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn with_embedded(job: &Job, subs: Vec<(usize, String, String)>) {
+        *job.media.lock().unwrap() = Some(MediaInfo { duration: None, video: None, audio: None, mode: Mode::Direct, height: None, audios: vec![], subs });
+    }
+
+    #[test]
+    fn portuguese_subtitle_embedded_or_beside_the_library_file() {
+        let dl = temp_dir("download");
+        let job = test_job(dl.join("Show.S03E01.mkv"), vec![]);
+        std::fs::write(&job.info.host_file, b"").unwrap();
+        // nada: nem externa, nem embutida (ffprobe sem legenda em português)
+        assert!(!has_portuguese_subtitle(&job, None));
+        with_embedded(&job, vec![(3, "eng".into(), String::new())]);
+        assert!(!has_portuguese_subtitle(&job, None));
+        // embutida "ass por Brazil" (caso do Apothecary S03E01)
+        with_embedded(&job, vec![(3, "eng".into(), String::new()), (8, "por".into(), "Brazil".into())]);
+        assert!(has_portuguese_subtitle(&job, None));
+        // só "por", sem título: português (pt)
+        with_embedded(&job, vec![(0, "por".into(), String::new())]);
+        assert!(has_portuguese_subtitle(&job, None));
+
+        // .srt do Bazarr ao lado do arquivo da biblioteca (pasta com outros episódios)
+        let job = test_job(dl.join("Show.S03E01.mkv"), vec![]);
+        let lib = temp_dir("biblioteca");
+        let video = lib.join("Show.S03E01.WEB-DL.MSubs-ToonsHub (brazilian).mkv");
+        for f in [&video, &lib.join("Show.S03E02 (brazilian).mkv"), &lib.join("Show.S03E02 (brazilian).pt-BR.srt")] {
+            std::fs::write(f, b"").unwrap();
+        }
+        assert!(!has_portuguese_subtitle(&job, Some(&video)));
+        std::fs::write(lib.join("Show.S03E01.WEB-DL.MSubs-ToonsHub (brazilian).pt-BR.hi.srt"), b"").unwrap();
+        assert!(has_portuguese_subtitle(&job, Some(&video)));
+        assert!(!has_portuguese_subtitle(&job, None));
+
+        // pasta Subs/ do torrent
+        let subs = dl.join("Subs");
+        std::fs::create_dir_all(&subs).unwrap();
+        std::fs::write(subs.join("2_Portuguese.srt"), b"").unwrap();
+        assert!(has_portuguese_subtitle(&test_job(dl.join("Show.S03E01.mkv"), vec![subs.join("2_Portuguese.srt")]), None));
+        let _ = std::fs::remove_dir_all(&dl);
+        let _ = std::fs::remove_dir_all(&lib);
+    }
+
+    #[test]
+    fn same_language_rule_for_player_and_check() {
+        assert_eq!(embedded_sub(8, "por", "Brazil").lang, "pt-BR");
+        assert_eq!(embedded_sub(0, "por", "").lang, "pt");
+        assert_eq!(embedded_sub(0, "pob", "").lang, "pt-BR");
+        assert_eq!(embedded_sub(0, "eng", "English [SDH]").label, "Inglês (SDH) (embutida)");
+        assert_eq!(folder_sub(Path::new("Subs/2_Portuguese.srt")).lang, "pt");
+        assert_eq!(crate::subs::language("pt-BR.hi").1, "pt-BR");
+    }
+
+    #[test]
+    fn subtitle_failure_is_saved_and_not_resumed() {
+        let job = test_job(PathBuf::from("/x/v.mkv"), vec![]);
+        assert_eq!(job.snapshot().failure, None);
+        job.give_up("legenda em português não apareceu".into());
+        let saved: JobInfo = serde_json::from_value(serde_json::to_value(job.snapshot()).unwrap()).unwrap();
+        assert_eq!(saved.phase, Phase::Failed);
+        assert_eq!(saved.failure.as_deref(), Some("legenda em português não apareceu"));
+        // depois do reinício: falha definitiva, com o motivo para o player
+        let restored = Job::new(saved, None);
+        assert_eq!(restored.gave_up().as_deref(), Some("legenda em português não apareceu"));
+        assert_eq!(restored.phase(), (Phase::Failed, Some("legenda em português não apareceu".into())));
+        // pedidos.json antigo (sem o campo) continua sendo lido
+        let mut old = serde_json::to_value(test_job(PathBuf::from("/x/v.mkv"), vec![]).snapshot()).unwrap();
+        old.as_object_mut().unwrap().remove("failure");
+        assert_eq!(serde_json::from_value::<JobInfo>(old).unwrap().failure, None);
     }
 
     #[test]

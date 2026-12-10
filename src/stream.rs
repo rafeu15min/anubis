@@ -416,12 +416,6 @@ fn sort_candidates(list: &mut [Candidate]) {
     });
 }
 
-/// Gravações de cinema e afins: o áudio vem do ambiente da sala.
-fn bad_audio(quality: &str) -> bool {
-    let q = quality.to_uppercase();
-    ["CAM", "TELESYNC", "TELECINE", "WORKPRINT", "DVDSCR", "REGIONAL"].iter().any(|k| q.contains(k))
-}
-
 impl Candidate {
     /// áudio em português, como o Radarr/Sonarr entenderam o nome
     pub fn portuguese(&self) -> bool {
@@ -1737,9 +1731,9 @@ impl Orchestrator {
 
     /// As dublagens de um título da biblioteca (filme: id no Radarr; episódio:
     /// no Sonarr): versões com áudio em português, inclusive as de zero
-    /// fontes, com a DHT sempre consultada. Só o áudio interessa, então a
-    /// qualidade da imagem não conta (fora gravações de cinema, de áudio ruim);
-    /// as com fontes primeiro, depois as menores.
+    /// fontes, com a DHT sempre consultada. Só o áudio interessa: fora as de
+    /// áudio ruim e o melhor áudio primeiro, depois as com fontes, depois as
+    /// menores (`dubrank.rs`; sem teto de tamanho).
     pub(crate) async fn dub_sources(&self, kind: Kind, arr_id: i64) -> Result<Vec<Candidate>> {
         let raw = match kind {
             Kind::Movie => {
@@ -1756,14 +1750,14 @@ impl Orchestrator {
                 }
             }
         };
-        let mut list: Vec<Candidate> = all_candidates(raw).into_iter().filter(|c| c.portuguese() && !bad_audio(&c.quality)).collect();
-        list.sort_by_key(|c| (c.seeders == 0, c.size == 0, c.size));
+        let mut list: Vec<Candidate> = all_candidates(raw).into_iter().filter(|c| c.portuguese() && !crate::dubrank::bad_audio(&c.quality, &c.title)).collect();
+        crate::dubrank::sort_dubs(&mut list);
         Ok(list)
     }
 
     /// Busca (sem travar o vídeo) a melhor dublagem avulsa de `job` — primeiro
     /// a já guardada no cache (`dubcache.rs`, sem rede), senão a melhor fonte
-    /// de `dub_sources` (que já ignora seeders = 0 e ordena por qualidade).
+    /// de `dub_sources` (melhor áudio acima do piso, depois as com fontes).
     async fn chase_dub(&self, job: &Arc<Job>, episode: Option<(i64, i64)>) -> DubChase {
         let key = crate::autodub::key(job.info.kind, job.info.id);
         if let Some((cached, path)) = self.cached_dub(&key).await

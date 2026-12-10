@@ -37,6 +37,11 @@ pub struct Config {
 pub struct ProwlarrCfg {
     pub url: String,
     pub api_key: String,
+    /// indexadores "protegidos" (pelo nome no Prowlarr), buscados à parte
+    /// com prazo maior e um de cada vez; sem a chave, o padrão do código
+    /// (`services::DEFAULT_SLOW_INDEXERS`)
+    #[serde(default)]
+    pub slow_indexers: Option<Vec<String>>,
 }
 
 /// Página de leitura (ver src/leitura.rs).

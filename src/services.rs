@@ -356,10 +356,96 @@ pub struct Prowlarr {
     key: String,
     http: Client,
     searches: Arc<Searches>,
+    /// indexadores "protegidos" (por nome), buscados à parte com prazo próprio
+    slow_names: Arc<Vec<String>>,
+    /// uma busca de cada vez nos protegidos (o FlareSolverr tem 1 CPU: três
+    /// navegadores juntos estouram os 30 s de cada pedido)
+    slow_gate: Arc<tokio::sync::Semaphore>,
 }
 
 /// Quanto tempo uma busca já feita (ou em andamento) é reaproveitada.
 const SEARCH_TTL: Duration = Duration::from_secs(300);
+/// Indexadores protegidos por padrão: passam pelo FlareSolverr (30 s por
+/// pedido, três tentativas do Prowlarr = até ~99 s). `[prowlarr]
+/// slow_indexers` troca a lista.
+pub const DEFAULT_SLOW_INDEXERS: [&str; 1] = ["Comando Torrents (BR)"];
+/// Prazo dos indexadores rápidos (respondem em até ~11 s).
+pub const FAST_DEADLINE: Duration = Duration::from_secs(20);
+/// Prazo dos protegidos, contado do pedido (inclui a fila do `slow_gate`).
+pub const SLOW_DEADLINE: Duration = Duration::from_secs(80);
+/// Busca sem grupos (livros, ou sem a lista de indexadores): o prazo de antes.
+const PLAIN_DEADLINE: Duration = Duration::from_secs(90);
+/// A busca em segundo plano espera o Prowlarr além do prazo de quem pediu:
+/// a resposta tardia (até ~99 s) fica guardada para o próximo pedido.
+const SEARCH_HTTP_TIMEOUT: Duration = Duration::from_secs(150);
+
+/// Os indexadores ligados em dois grupos. `fallback`: sem a lista do
+/// Prowlarr, uma busca só em `fast` (vazio = todos) com o prazo antigo.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Groups {
+    pub fast: Vec<i64>,
+    pub slow: Vec<i64>,
+    slow_names: Vec<String>,
+    fallback: bool,
+}
+
+impl Groups {
+    /// Sem a lista de indexadores: busca única em `within` (vazio = todos).
+    pub fn fallback(within: &[i64]) -> Self {
+        Self { fast: within.to_vec(), fallback: true, ..Self::default() }
+    }
+}
+
+/// Separa os indexadores ligados (`GET indexer`, só os de `within` se não
+/// vazio) em rápidos e protegidos, pelo nome.
+pub fn split_indexers(list: &Value, slow: &[String], within: &[i64]) -> Groups {
+    let within: std::collections::HashSet<i64> = within.iter().copied().collect();
+    let slow: std::collections::HashSet<&str> = slow.iter().map(String::as_str).collect();
+    let enabled = list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| i["enable"] == true)
+        .filter_map(|i| Some((i["id"].as_i64()?, i["name"].as_str().unwrap_or_default())))
+        .filter(|(id, _)| within.is_empty() || within.contains(id));
+    let mut g = Groups::default();
+    for (id, name) in enabled {
+        if slow.contains(name) {
+            g.slow.push(id);
+            g.slow_names.push(name.to_owned());
+        } else {
+            g.fast.push(id);
+        }
+    }
+    g
+}
+
+/// Resultado de uma busca nos dois grupos. `partial`: o grupo que ficou de
+/// fora (prazo ou erro) — o que faltou é "não sei", nunca "não tem".
+#[derive(Debug, Default)]
+pub struct Split {
+    pub found: Vec<Value>,
+    pub partial: Option<String>,
+}
+
+/// Junta as respostas dos dois grupos: erro só se os dois falharem.
+fn merge_groups(fast: Result<Vec<Value>>, slow: Result<Vec<Value>>, slow_label: &str) -> Result<Split> {
+    match (fast, slow) {
+        (Ok(mut found), Ok(more)) => {
+            found.extend(more);
+            Ok(Split { found, partial: None })
+        }
+        (Ok(found), Err(e)) => {
+            tracing::warn!("Prowlarr ({slow_label}): {e:#}; seguindo com os rápidos");
+            Ok(Split { found, partial: Some(slow_label.to_owned()) })
+        }
+        (Err(e), Ok(found)) => {
+            tracing::warn!("Prowlarr (rápidos): {e:#}; seguindo com {slow_label}");
+            Ok(Split { found, partial: Some("rápidos".to_owned()) })
+        }
+        (Err(e), Err(_)) => Err(e),
+    }
+}
 
 type Found = std::result::Result<Arc<Vec<Value>>, String>;
 type Outcome = watch::Receiver<Option<Found>>;
@@ -399,8 +485,45 @@ impl Searches {
 }
 
 impl Prowlarr {
-    pub fn new(base: &str, key: &str) -> Result<Self> {
-        Ok(Self { base: base.trim_end_matches('/').into(), key: key.trim().into(), http: http()?, searches: Arc::default() })
+    /// `slow`: os indexadores protegidos por nome (None = DEFAULT_SLOW_INDEXERS).
+    pub fn new(base: &str, key: &str, slow: Option<Vec<String>>) -> Result<Self> {
+        let slow = slow.unwrap_or_else(|| DEFAULT_SLOW_INDEXERS.map(String::from).to_vec());
+        Ok(Self {
+            base: base.trim_end_matches('/').into(),
+            key: key.trim().into(),
+            http: http()?,
+            searches: Arc::default(),
+            slow_names: Arc::new(slow),
+            slow_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+        })
+    }
+
+    /// Os grupos de `within` (vazio = todos) a partir da lista `GET indexer`.
+    pub fn split(&self, list: &Value, within: &[i64]) -> Groups {
+        split_indexers(list, &self.slow_names, within)
+    }
+
+    /// Busca `query` nos dois grupos ao mesmo tempo, cada um no seu prazo
+    /// (rápidos FAST_DEADLINE, protegidos SLOW_DEADLINE, um de cada vez). O
+    /// grupo que estoura fica de fora e marca `partial`; a busca dele segue em
+    /// segundo plano e a resposta fica guardada para o próximo pedido.
+    pub async fn search_split(&self, query: &str, categories: &[u32], limit: u32, g: &Groups) -> Result<Split> {
+        if g.fallback {
+            let found = self.search_in(query, categories, limit, &g.fast, PLAIN_DEADLINE).await?;
+            return Ok(Split { found, partial: None });
+        }
+        let fast = self.search_group(query, categories, limit, &g.fast, FAST_DEADLINE, None);
+        let slow = self.search_group(query, categories, limit, &g.slow, SLOW_DEADLINE, Some(self.slow_gate.clone()));
+        let (fast, slow) = tokio::join!(fast, slow);
+        merge_groups(fast, slow, &g.slow_names.join(", "))
+    }
+
+    /// Um grupo: sem indexadores, nada a buscar (vazio aqui não é "todos").
+    async fn search_group(&self, query: &str, categories: &[u32], limit: u32, ids: &[i64], deadline: Duration, gate: Option<Arc<tokio::sync::Semaphore>>) -> Result<Vec<Value>> {
+        if ids.is_empty() {
+            return Ok(vec![]);
+        }
+        self.search_with(query, categories, limit, ids, deadline, gate).await
     }
 
     /// Esquece as buscas guardadas (um indexador voltou ou caiu: o que elas
@@ -415,19 +538,29 @@ impl Prowlarr {
     /// Prowlarr pede a cada site (o 1337x tem 20 por página): mais que 20
     /// multiplica as consultas — e o Cloudflare dele bloqueia o IP (erro 1006).
     pub async fn search(&self, query: &str, categories: &[u32], limit: u32) -> Result<Vec<Value>> {
-        self.search_in(query, categories, limit, &[]).await
+        self.search_in(query, categories, limit, &[], PLAIN_DEADLINE).await
     }
 
-    /// O mesmo, só nesses indexadores (ids do Prowlarr; vazio = todos).
-    pub async fn search_in(&self, query: &str, categories: &[u32], limit: u32, indexers: &[i64]) -> Result<Vec<Value>> {
+    /// O mesmo, só nesses indexadores (ids do Prowlarr; vazio = todos), com
+    /// prazo: passado, desiste (a busca segue em segundo plano).
+    pub async fn search_in(&self, query: &str, categories: &[u32], limit: u32, indexers: &[i64], deadline: Duration) -> Result<Vec<Value>> {
+        self.search_with(query, categories, limit, indexers, deadline, None).await
+    }
+
+    /// `gate`: a busca nova só vai ao Prowlarr com a vez (protegidos); o
+    /// prazo de quem pede conta a espera da vez.
+    async fn search_with(&self, query: &str, categories: &[u32], limit: u32, indexers: &[i64], deadline: Duration, gate: Option<Arc<tokio::sync::Semaphore>>) -> Result<Vec<Value>> {
         let cats: String = categories.iter().map(|c| format!("&categories={c}")).collect();
         let ids: String = indexers.iter().map(|i| format!("&indexerIds={i}")).collect();
         let url = format!("{}/api/v1/search?query={}&type=search&limit={limit}{cats}{ids}", self.base, url_encode(query));
         let (mut rx, starter) = self.searches.join(&url);
         if let Some(tx) = starter {
-            self.spawn_search(url, tx);
+            self.spawn_search(url, tx, gate);
         }
-        let done = rx.wait_for(Option::is_some).await.context("Prowlarr busca: interrompida")?;
+        let done = tokio::time::timeout(deadline, rx.wait_for(Option::is_some))
+            .await
+            .map_err(|_| anyhow::anyhow!("Prowlarr busca: prazo de {} s esgotado (segue em segundo plano)", deadline.as_secs()))?
+            .context("Prowlarr busca: interrompida")?;
         match done.as_ref() {
             Some(Ok(found)) => Ok(found.as_ref().clone()),
             Some(Err(e)) => bail!("{e}"),
@@ -437,11 +570,16 @@ impl Prowlarr {
 
     /// Faz a busca numa tarefa própria: quem pediu pode desistir (a conexão
     /// do celular cai) sem derrubar a busca, que fica para o próximo pedido.
-    /// Falha não é guardada: o próximo pedido tenta de novo.
-    fn spawn_search(&self, url: String, tx: watch::Sender<Option<Found>>) {
+    /// Falha não é guardada: o próximo pedido tenta de novo. Com `gate`,
+    /// espera a vez (protegidos, um de cada vez) e a segura até a resposta.
+    fn spawn_search(&self, url: String, tx: watch::Sender<Option<Found>>, gate: Option<Arc<tokio::sync::Semaphore>>) {
         let (http, key, searches) = (self.http.clone(), self.key.clone(), self.searches.clone());
         tokio::spawn(async move {
-            let req = http.get(&url).header("X-Api-Key", &key).timeout(Duration::from_secs(90));
+            let _turn = match gate {
+                Some(g) => g.acquire_owned().await.ok(),
+                None => None,
+            };
+            let req = http.get(&url).header("X-Api-Key", &key).timeout(SEARCH_HTTP_TIMEOUT);
             let found = send::<Vec<Value>>(counted(req), "Prowlarr busca").await.map(Arc::new).map_err(|e| format!("{e:#}"));
             if found.is_err() {
                 searches.drop_one(&url);
@@ -907,7 +1045,95 @@ impl Jellyfin {
 
 #[cfg(test)]
 mod tests {
-    use super::{Searches, is_query_limit, without_keys};
+    use super::*;
+
+    /// Prowlarr de mentira: responde `[]` depois de `delay` e conta quantas
+    /// buscas ficaram abertas ao mesmo tempo (o máximo).
+    async fn fake_prowlarr(delay: Duration) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (open, max) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let peak = max.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let (open, max) = (open.clone(), max.clone());
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    max.fetch_max(open.fetch_add(1, SeqCst) + 1, SeqCst);
+                    tokio::time::sleep(delay).await;
+                    open.fetch_sub(1, SeqCst);
+                    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n[]").await;
+                });
+            }
+        });
+        (base, peak)
+    }
+
+    #[test]
+    fn slow_indexers_are_split_by_name() {
+        let list = serde_json::json!([
+            { "id": 2, "name": "Nyaa.si", "enable": true },
+            { "id": 3, "name": "Comando Torrents (BR)", "enable": true },
+            { "id": 5, "name": "BluDV (BR)", "enable": false },
+            { "id": 7, "name": "The Pirate Bay", "enable": true },
+        ]);
+        let slow = DEFAULT_SLOW_INDEXERS.map(String::from).to_vec();
+        let g = split_indexers(&list, &slow, &[]);
+        assert_eq!((g.fast.as_slice(), g.slow.as_slice()), (&[2, 7][..], &[3][..]));
+        assert_eq!(g.slow_names, ["Comando Torrents (BR)"]);
+        // só os de `within` (o romaji vai só aos de fora: sem protegidos)
+        let g = split_indexers(&list, &slow, &[2]);
+        assert_eq!((g.fast.as_slice(), g.slow.is_empty()), (&[2][..], true));
+        // override pela config
+        let g = split_indexers(&list, &["The Pirate Bay".to_owned()], &[]);
+        assert_eq!((g.fast.as_slice(), g.slow.as_slice()), (&[2, 3][..], &[7][..]));
+    }
+
+    #[test]
+    fn deadlines_differ_by_group() {
+        assert_eq!((FAST_DEADLINE.as_secs(), SLOW_DEADLINE.as_secs()), (20, 80));
+        assert!(SEARCH_HTTP_TIMEOUT > SLOW_DEADLINE + Duration::from_secs(19), "a resposta tardia (~99 s) ainda é guardada");
+    }
+
+    #[test]
+    fn a_failed_group_makes_a_partial_result() {
+        let hit = || Ok(vec![serde_json::json!({ "guid": "a" })]);
+        let late = || Err(anyhow::anyhow!("prazo"));
+        let s = merge_groups(hit(), late(), "Comando Torrents (BR)").unwrap();
+        assert_eq!((s.found.len(), s.partial.as_deref()), (1, Some("Comando Torrents (BR)")));
+        let s = merge_groups(late(), hit(), "Comando Torrents (BR)").unwrap();
+        assert_eq!(s.partial.as_deref(), Some("rápidos"));
+        assert!(merge_groups(hit(), hit(), "x").unwrap().partial.is_none());
+        assert!(merge_groups(late(), late(), "x").is_err());
+    }
+
+    #[tokio::test]
+    async fn late_search_gives_up_but_fills_the_cache() {
+        let (base, _) = fake_prowlarr(Duration::from_millis(300)).await;
+        let p = Prowlarr::new(&base, "k", None).unwrap();
+        let err = p.search_in("lazarus s01", &[], 20, &[3], Duration::from_millis(50)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("prazo"), "{err:#}");
+        // a busca seguiu em segundo plano: o próximo pedido pega a guardada na hora
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(p.search_in("lazarus s01", &[], 20, &[3], Duration::from_millis(50)).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn protected_searches_go_one_at_a_time() {
+        let (base, peak) = fake_prowlarr(Duration::from_millis(100)).await;
+        let p = Prowlarr::new(&base, "k", None).unwrap();
+        let g = Groups { fast: vec![], slow: vec![3], slow_names: vec!["Comando Torrents (BR)".into()], fallback: false };
+        let (a, b, c) = tokio::join!(p.search_split("a", &[], 20, &g), p.search_split("b", &[], 20, &g), p.search_split("c", &[], 20, &g));
+        assert!(a.unwrap().partial.is_none() && b.unwrap().partial.is_none() && c.unwrap().partial.is_none());
+        assert_eq!(peak.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // os rápidos vão juntos
+        let g = Groups { fast: vec![2], ..Groups::default() };
+        let _ = tokio::join!(p.search_split("d", &[], 20, &g), p.search_split("e", &[], 20, &g), p.search_split("f", &[], 20, &g));
+        assert_eq!(peak.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
 
     /// As duas mensagens de 429 da porta Torznab do Prowlarr (v2.6.5).
     /// A segunda busca igual espera a primeira; depois de esquecer, começa outra.

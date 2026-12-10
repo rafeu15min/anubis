@@ -25,7 +25,8 @@ use tracing::{info, warn};
 #[derive(Clone)]
 enum Entry {
     Checking,
-    Done { at: Instant, eps: HashMap<i64, Avail> },
+    /// avaliado; vale até `until`
+    Done { until: Instant, eps: HashMap<i64, Avail> },
 }
 
 #[derive(Default)]
@@ -33,6 +34,9 @@ pub struct Cache(Mutex<HashMap<i64, Entry>>);
 
 /// por quanto tempo vale uma avaliação (a menor validade entre os selos)
 const TTL: Duration = Duration::from_secs(24 * 3600);
+/// avaliação com busca parcial (um grupo estourou o prazo): "não sei" vale
+/// pouco, como o `Unknown` dos cartões
+const PARTIAL_TTL: Duration = Duration::from_secs(3600);
 
 impl Orchestrator {
     /// O que se sabe dos episódios da série (id do episódio no Sonarr → selo);
@@ -40,7 +44,7 @@ impl Orchestrator {
     pub async fn episode_availability(self: &Arc<Self>, tvdb: i64) -> Option<HashMap<i64, Avail>> {
         let mut cache = self.episode_avail.0.lock().await;
         match cache.get(&tvdb) {
-            Some(Entry::Done { at, eps }) if at.elapsed() < TTL => return Some(eps.clone()),
+            Some(Entry::Done { until, eps }) if *until > Instant::now() => return Some(eps.clone()),
             Some(Entry::Checking) => return None,
             _ => {}
         }
@@ -50,14 +54,14 @@ impl Orchestrator {
         tokio::spawn(async move {
             let t = Instant::now();
             let entry = match me.evaluate_episodes(tvdb).await {
-                Ok(eps) => {
-                    info!("episódios da série {tvdb}: {} avaliados em {} s", eps.len(), t.elapsed().as_secs());
-                    Entry::Done { at: Instant::now(), eps }
+                Ok((eps, partial)) => {
+                    info!("episódios da série {tvdb}: {} avaliados em {} s{}", eps.len(), t.elapsed().as_secs(), if partial { " (busca parcial)" } else { "" });
+                    Entry::Done { until: Instant::now() + if partial { PARTIAL_TTL } else { TTL }, eps }
                 }
                 Err(e) => {
                     warn!("episódios da série {tvdb}: {e:#}");
                     // tenta de novo na próxima pergunta
-                    Entry::Done { at: Instant::now() - TTL, eps: HashMap::new() }
+                    Entry::Done { until: Instant::now(), eps: HashMap::new() }
                 }
             };
             me.episode_avail.0.lock().await.insert(tvdb, entry);
@@ -65,7 +69,9 @@ impl Orchestrator {
         None
     }
 
-    async fn evaluate_episodes(&self, tvdb: i64) -> Result<HashMap<i64, Avail>> {
+    /// Os selos dos episódios que faltam e se alguma busca foi parcial (um
+    /// grupo de indexadores estourou o prazo).
+    async fn evaluate_episodes(&self, tvdb: i64) -> Result<(HashMap<i64, Avail>, bool)> {
         let sonarr = self.sonarr.as_ref().context("Sonarr não configurado")?;
         let p = self.prowlarr.as_ref().context("Prowlarr não configurado")?;
         let series = sonarr.find("series", "tvdbId", tvdb).await?.context("série fora do Sonarr")?;
@@ -79,7 +85,7 @@ impl Orchestrator {
             .filter(|e| e["airDateUtc"].as_str().is_some_and(|d| *d <= *now.as_str()))
             .collect();
         if missing.is_empty() {
-            return Ok(HashMap::new());
+            return Ok((HashMap::new(), false));
         }
         let name = series_name(series["title"].as_str().unwrap_or_default());
         let pt = match (&self.tmdb, series["tmdbId"].as_i64().filter(|id| *id > 0)) {
@@ -119,10 +125,14 @@ impl Orchestrator {
         romaji_queries.dedup();
         let foreign: Vec<i64> = crate::stream::foreign_indexers(&indexers).into_iter().filter(|i| ids.contains(i)).collect();
         let mut found: Vec<Value> = vec![];
+        let mut partial = false;
         let all = queries.iter().map(|q| (q, &ids)).chain(romaji_queries.iter().map(|q| (q, &foreign)));
         for (q, ids) in all {
-            // uma por vez: os sites com Cloudflare bloqueiam rajadas
-            found.extend(p.search_in(q, &[], crate::services::ONE_PAGE, ids).await.with_context(|| format!("busca \"{q}\""))?);
+            // uma por vez: os sites com Cloudflare bloqueiam rajadas; rápidos e
+            // protegidos (Comando) em separado, cada um no seu prazo
+            let split = p.search_split(q, &[], crate::services::ONE_PAGE, &p.split(&indexers, ids)).await.with_context(|| format!("busca \"{q}\""))?;
+            partial |= split.partial.is_some();
+            found.extend(split.found);
         }
         if self.cfg.bitmagnet.is_some() {
             found.extend(self.bitmagnet_search(&name).await.unwrap_or_default());
@@ -168,26 +178,50 @@ impl Orchestrator {
                 *e = (*e).min(audio);
             }
         }
-        let eps: HashMap<i64, Avail> = by_number
-            .values()
-            .map(|id| {
-                let a = match best.get(id) {
-                    Some(Audio::Portuguese) => Avail::Dubbed,
-                    Some(Audio::Original) => Avail::Subbed,
-                    _ => Avail::Nothing,
-                };
-                (*id, a)
-            })
-            .collect();
-        // o título inteiro: o que vale para todos os episódios que faltam
-        let whole = if eps.values().any(|a| *a == Avail::Dubbed) {
-            Avail::Dubbed
-        } else if eps.values().any(|a| *a == Avail::Subbed) {
-            Avail::Subbed
-        } else {
-            Avail::Nothing
-        };
+        let eps: HashMap<i64, Avail> = by_number.values().map(|id| (*id, episode_verdict(best.get(id).copied(), partial))).collect();
+        let whole = whole_verdict(&eps, partial);
         self.availability.set(Kind::Series, tvdb, whole).await;
-        Ok(eps)
+        Ok((eps, partial))
+    }
+}
+
+/// O selo de um episódio pelo melhor áudio achado. Busca parcial sem nada
+/// é "não sei", nunca "sem fonte".
+fn episode_verdict(best: Option<Audio>, partial: bool) -> Avail {
+    match best {
+        Some(Audio::Portuguese) => Avail::Dubbed,
+        Some(Audio::Original) => Avail::Subbed,
+        _ if partial => Avail::Unknown,
+        _ => Avail::Nothing,
+    }
+}
+
+/// O título inteiro: o que vale para todos os episódios que faltam.
+fn whole_verdict(eps: &HashMap<i64, Avail>, partial: bool) -> Avail {
+    if eps.values().any(|a| *a == Avail::Dubbed) {
+        Avail::Dubbed
+    } else if eps.values().any(|a| *a == Avail::Subbed) {
+        Avail::Subbed
+    } else if partial {
+        Avail::Unknown
+    } else {
+        Avail::Nothing
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_search_is_unknown_not_nothing() {
+        assert_eq!(episode_verdict(None, true), Avail::Unknown);
+        assert_eq!(episode_verdict(None, false), Avail::Nothing);
+        assert_eq!(episode_verdict(Some(Audio::Other), true), Avail::Unknown);
+        assert_eq!(episode_verdict(Some(Audio::Portuguese), true), Avail::Dubbed);
+        let eps: HashMap<i64, Avail> = [(1, Avail::Unknown), (2, Avail::Unknown)].into();
+        assert_eq!(whole_verdict(&eps, true), Avail::Unknown);
+        let eps: HashMap<i64, Avail> = [(1, Avail::Nothing)].into();
+        assert_eq!(whole_verdict(&eps, false), Avail::Nothing);
     }
 }

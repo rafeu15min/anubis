@@ -2238,35 +2238,37 @@ impl Orchestrator {
         let (q_ep, q_season) = (format!("{} S{s:02}E{e:02}", query(&name, None)), format!("{} S{s:02}", query(&name, None)));
         let mut queries = vec![(q_ep.clone(), vec![]), (q_season.clone(), vec![])];
         queries.extend(pt.as_deref().map(|pt| (query(pt, None), vec![])));
+        // a lista de indexadores separa os protegidos (Comando: prazo e vez
+        // próprios); sem ela, busca única como antes
+        let indexers = p.get_json("indexer").await.inspect_err(|e| warn!("Prowlarr: lista de indexadores: {e:#}")).ok();
         if let Some(r) = &romaji {
             // o romaji só nos sites de fora: os brasileiros não usam esse nome, e
             // cada busca neles entra na fila do FlareSolverr (~2 s cada)
-            let foreign = match p.get_json("indexer").await {
-                Ok(list) => foreign_indexers(&list),
-                Err(_) => vec![],
-            };
+            let foreign = indexers.as_ref().map(foreign_indexers).unwrap_or_default();
             queries.push((format!("{} {e:02}", query(r, None)), foreign.clone()));
             queries.extend(abs.filter(|a| *a != e).map(|a| (format!("{} {a:02}", query(r, None)), foreign)));
         }
         let started = Instant::now();
         let mut set = tokio::task::JoinSet::new();
         for (q, ids) in queries {
+            let groups = indexers.as_ref().map_or_else(|| crate::services::Groups::fallback(&ids), |list| p.split(list, &ids));
             let p = p.clone();
-            set.spawn(async move { p.search_in(&q, &[], ONE_PAGE, &ids).await });
+            set.spawn(async move { p.search_split(&q, &[], ONE_PAGE, &groups).await });
         }
         let mut found: Vec<Value> = vec![];
         let mut seen = HashSet::new();
-        while let Some(list) = set.join_next().await {
-            for r in list.context("busca no Prowlarr")?.unwrap_or_else(|e| {
+        // grupos que estouraram o prazo em alguma busca (o resto segue)
+        let mut partial: std::collections::BTreeSet<String> = Default::default();
+        while let Some(done) = set.join_next().await {
+            let split = done.context("busca no Prowlarr")?.unwrap_or_else(|e| {
                 warn!("Prowlarr: {e:#}");
-                vec![]
-            }) {
-                if r["protocol"] == "torrent" && seen.insert(r["guid"].as_str().unwrap_or_default().to_owned()) {
-                    found.push(r);
-                }
-            }
+                crate::services::Split::default()
+            });
+            partial.extend(split.partial);
+            found.extend(split.found.into_iter().filter(|r| r["protocol"] == "torrent" && seen.insert(r["guid"].as_str().unwrap_or_default().to_owned())));
         }
         let searched = started.elapsed();
+        let partial = if partial.is_empty() { String::new() } else { format!(" (parcial: {})", partial.into_iter().collect::<Vec<_>>().join(", ")) };
         let profile = sonarr.get_json(&format!("qualityprofile/{}", series["qualityProfileId"])).await?;
         let wanted = Wanted {
             series_id: series["id"].as_i64().unwrap_or(0),
@@ -2298,7 +2300,7 @@ impl Orchestrator {
         }
         let judged = started.elapsed();
         let tracks = if anime { self.tracks_of(mine.iter().map(|(r, _)| r), always_dht).await } else { HashMap::new() };
-        info!("{name} S{s:02}E{e:02}: {} versões deste episódio — buscas {searched:.1?}, nomes {:.1?}, faixas {:.1?}", mine.len(), judged - searched, started.elapsed() - judged);
+        info!("{name} S{s:02}E{e:02}: {} versões deste episódio — buscas {searched:.1?}{partial}, nomes {:.1?}, faixas {:.1?}", mine.len(), judged - searched, started.elapsed() - judged);
         let mut out: Vec<Value> = mine
             .iter()
             .filter_map(|(r, parsed)| judge(r, parsed, &profile, &wanted, crate::tosho::info_hash(r).and_then(|h| tracks.get(&h))))

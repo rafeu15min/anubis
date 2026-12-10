@@ -106,6 +106,10 @@ region = "BR"
 # [prowlarr]
 # url = "http://10.10.10.2:9696"
 # api_key = ""
+# Indexadores lentos (FlareSolverr): cada busca vai em dois grupos, os rápidos
+# com prazo de 20 s e estes com 80 s, um de cada vez; o que estourar fica de
+# fora (resultado parcial = "não sei"). Padrão: ["Comando Torrents (BR)"].
+# slow_indexers = ["Comando Torrents (BR)"]
 
 # Opcional: bitmagnet, o catálogo do que circula na DHT do BitTorrent (acha o
 # que os sites não têm). A busca dele entra só em último caso: quando as

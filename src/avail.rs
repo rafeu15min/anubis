@@ -360,19 +360,22 @@ impl Orchestrator {
         let mut seen = HashSet::new();
         names.retain(|n| seen.insert(words(n)));
         let cats: &[u32] = if w.kind == Kind::Movie { &[2000] } else { &[5000, 5070] };
-        let ids: Vec<i64> = match p.get_json("indexer").await {
-            Ok(list) => list
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|i| i["enable"] == true && i["protocol"] == "torrent" && !skipped(i["name"].as_str().unwrap_or_default()))
-                .filter_map(|i| i["id"].as_i64())
-                .collect(),
+        let list = match p.get_json("indexer").await {
+            Ok(list) => list,
             Err(e) => {
                 warn!("disponibilidade: lista de indexadores: {e:#}");
                 return Avail::Unknown;
             }
         };
+        let ids: Vec<i64> = list
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|i| i["enable"] == true && i["protocol"] == "torrent" && !skipped(i["name"].as_str().unwrap_or_default()))
+            .filter_map(|i| i["id"].as_i64())
+            .collect();
+        // rápidos e protegidos (Comando) em separado, cada um no seu prazo
+        let groups = p.split(&list, &ids);
         // o primeiro nome (português) sem ano; o segundo (ou o mesmo, se só há
         // um) com o ano, em filme
         let Some(first) = names.first() else { return Avail::Unknown };
@@ -380,16 +383,20 @@ impl Orchestrator {
         let mut queries = vec![query(first, None), query(second, w.year.filter(|_| w.kind == Kind::Movie))];
         queries.dedup();
         let mut found: Vec<Value> = vec![];
+        // uma busca falhou ou um grupo estourou o prazo (parcial): "não sei"
         let mut failed = false;
-        let (a, b) = tokio::join!(p.search_in(&queries[0], cats, crate::services::ONE_PAGE, &ids), async {
+        let (a, b) = tokio::join!(p.search_split(&queries[0], cats, crate::services::ONE_PAGE, &groups), async {
             match queries.get(1) {
-                Some(q) => p.search_in(q, cats, crate::services::ONE_PAGE, &ids).await,
-                None => Ok(vec![]),
+                Some(q) => p.search_split(q, cats, crate::services::ONE_PAGE, &groups).await,
+                None => Ok(Default::default()),
             }
         });
         for r in [a, b] {
             match r {
-                Ok(list) => found.extend(list),
+                Ok(split) => {
+                    failed |= split.partial.is_some();
+                    found.extend(split.found);
+                }
                 Err(e) => {
                     warn!("disponibilidade de {}: {e:#}", w.names[0]);
                     failed = true;
@@ -431,13 +438,21 @@ impl Orchestrator {
                 return Avail::Dubbed;
             }
         }
-        if original_found {
-            Avail::Subbed
-        } else if failed || self.indexers_down().await.iter().any(|n| !skipped(n)) {
-            Avail::Unknown
-        } else {
-            Avail::Nothing
-        }
+        let unsure = failed || self.indexers_down().await.iter().any(|n| !skipped(n));
+        verdict(original_found, unsure)
+    }
+}
+
+/// Sem dublagem achada: legendado se há o original; senão, "sem fonte" só
+/// quando todas as buscas responderam por inteiro — parcial, falha ou
+/// indexador fora é "não sei" (guardado 1 h, não 1 dia).
+fn verdict(original_found: bool, unsure: bool) -> Avail {
+    if original_found {
+        Avail::Subbed
+    } else if unsure {
+        Avail::Unknown
+    } else {
+        Avail::Nothing
     }
 }
 
@@ -482,6 +497,15 @@ pub async fn run(orch: Arc<Orchestrator>) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn partial_search_never_becomes_nothing() {
+        // parcial (Comando de fora) sem resultado: "não sei", nunca "sem fonte"
+        assert_eq!(verdict(false, true), Avail::Unknown);
+        assert_eq!(verdict(false, false), Avail::Nothing);
+        assert_eq!(verdict(true, true), Avail::Subbed);
+        assert!(Avail::Unknown.ttl() < Avail::Nothing.ttl());
+    }
 
     #[test]
     fn a_release_belongs_to_the_title_by_name_and_year() {

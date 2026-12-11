@@ -110,9 +110,11 @@ Torrent que o Tosho não tem continua julgado pelo nome. As respostas ficam em
 dias, "não tem" por 6 h; erro e 429 nunca (429 espera o `Retry-After`, ou 2,
 4, 8 s, e tenta de novo). O que estoura o prazo segue em segundo plano e
 enche o cache; o log conta hashes, acertos do cache, consultas, 429 e tempo.
-Sem dublagem e com faixas sem resposta, a dublagem automática anota "faixas
-pendentes: X de Y consultadas" e tenta de novo em 1 h (não "nenhuma dublagem
-nas fontes").
+Na busca de dublagem, as 3 versões "Multi-Audio" mais prováveis que seguem
+sem faixas (e com fontes) têm só o começo do vídeo baixado (8 MB) e lido pelo
+ffprobe (`src/headprobe.rs`); falha é "não sei", nunca barra. Sem dublagem e
+com faixas sem resposta, a dublagem automática anota "faixas pendentes: X de
+Y consultadas" e tenta de novo em 1 h (não "nenhuma dublagem nas fontes").
 
 A regex do formato "Anubis · Legenda PT-BR" também reconhece "Multiple
 Subtitle" e "[POR-BR]" (a lista de legendas dos grupos de anime) e é

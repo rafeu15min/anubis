@@ -26,6 +26,7 @@ mod dubsync;
 mod external;
 mod foryou;
 mod gosto;
+mod headprobe;
 mod indexers;
 mod kosync;
 mod openlibrary;

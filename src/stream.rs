@@ -330,8 +330,8 @@ pub struct Candidate {
     pub(crate) raw: Value,
 }
 
-/// Quantas versões tiveram as faixas conferidas (Anime Tosho): `pending` > 0
-/// é "não sei", nunca "não tem".
+/// Quantas versões tiveram as faixas conferidas (Anime Tosho ou começo do
+/// torrent): `pending` > 0 é "não sei", nunca "não tem".
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Coverage {
     pub(crate) asked: usize,
@@ -2341,7 +2341,11 @@ impl Orchestrator {
             }
         }
         let judged = started.elapsed();
-        let look = if anime { self.tracks_of(mine.iter().map(|(r, _)| r), always_dht).await } else { Lookup::default() };
+        let mut look = if anime { self.tracks_of(mine.iter().map(|(r, _)| r), always_dht).await } else { Lookup::default() };
+        // busca de dublagem: as mais prováveis ainda sem faixas, pelo começo do torrent
+        if anime && always_dht {
+            self.probe_heads(&mine.iter().map(|(r, _)| r).collect::<Vec<_>>(), &mut look, (s, e)).await;
+        }
         let coverage = Coverage::of(&look);
         info!(
             "{name} S{s:02}E{e:02}: {} versões deste episódio — buscas {searched:.1?}{partial}, nomes {:.1?}, faixas {:.1?} ({} de {})",

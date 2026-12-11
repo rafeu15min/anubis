@@ -72,6 +72,34 @@ impl Tracks {
         }
         out
     }
+
+    /// As faixas de áudio que o ffprobe leu (tag de idioma, título) no nome
+    /// do MediaInfo; None se nenhuma diz o idioma (aí é "não sei").
+    pub(crate) fn from_probe<'a>(audio: impl Iterator<Item = (&'a str, &'a str)>) -> Option<Tracks> {
+        let names: Vec<String> = audio.map(|(lang, title)| language_name(lang, title)).collect();
+        names.iter().any(|n| !n.is_empty()).then_some(Tracks { audio: names, subs: vec![] })
+    }
+}
+
+/// Tag ISO do ffprobe ("por", "jpn") → nome do MediaInfo; o título
+/// ("Português (Brasil)", "Dublado") vale para o português sem tag.
+fn language_name(lang: &str, title: &str) -> String {
+    let t = title.to_lowercase();
+    if ["portug", "brasil", "brazil", "dublad"].iter().any(|k| t.contains(k)) {
+        return "Portuguese (BR)".into();
+    }
+    let name = match crate::subs::language(lang).1.as_str() {
+        "pt-BR" | "pt" => "Portuguese (BR)",
+        "en" => "English",
+        "ja" => "Japanese",
+        "es" => "Spanish",
+        "fr" => "French",
+        "it" => "Italian",
+        "de" => "German",
+        "und" => "",
+        other => return other.to_owned(),
+    };
+    name.to_owned()
 }
 
 /// O que se sabe de um hash (gravado em `faixas.json`).
@@ -168,6 +196,12 @@ impl Tosho {
             out.record(h, reply);
         }
         out
+    }
+
+    /// Guarda faixas achadas por outro caminho (o ffprobe do começo do torrent).
+    pub async fn remember(&self, hash: &str, tracks: Tracks) {
+        self.0.cache.lock().await.insert(hash.to_lowercase(), Known { at: now(), tracks: Some(tracks) });
+        self.0.save().await;
     }
 
     /// Põe em `out` o que o cache já sabe e devolve os hashes que faltam
@@ -380,6 +414,15 @@ mod tests {
         assert_eq!(info_hash(&json!({ "infoHash": h.to_uppercase() })), Some(h.to_owned()));
         assert_eq!(info_hash(&json!({ "guid": format!("magnet:?xt=urn:btih:{h}&dn=x") })), Some(h.to_owned()));
         assert_eq!(info_hash(&json!({ "guid": "https://nyaa.si/view/1" })), None);
+    }
+
+    #[test]
+    fn probe_tags_become_mediainfo_names() {
+        let t = Tracks::from_probe([("jpn", ""), ("eng", ""), ("por", ""), ("", "Português (Brasil)"), ("hun", "")].into_iter()).unwrap();
+        assert_eq!(t.audio, ["Japanese", "English", "Portuguese (BR)", "Portuguese (BR)", "hun"]);
+        assert!(t.portuguese_audio() && t.has_audio("Japanese"));
+        // nenhuma faixa diz o idioma: "não sei", não "sem português"
+        assert_eq!(Tracks::from_probe([("", ""), ("und", "Stereo")].into_iter()), None);
     }
 
     fn scratch(name: &str) -> PathBuf {

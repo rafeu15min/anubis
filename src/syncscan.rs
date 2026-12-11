@@ -2,20 +2,26 @@
 //!
 //! Quando os três pontos do `check_sync` (`mux.rs`) discordam, a diferença
 //! costuma ser um degrau: um trecho a mais numa das versões (Lazarus S01E13:
-//! 3,01 s até o min ~8 e 3,68 s depois). Tudo em memória, sobre os ataques e a
-//! energia a cada 10 ms das faixas já decodificadas, no tempo do vídeo (a
-//! dublagem já esticada pela velocidade):
+//! 3,01 s até o min ~8 e 3,68 s depois). Mesmo quando concordam, dois saltos
+//! opostos entre eles se cancelam. Modelo: o atraso é constante por trecho
+//! (a velocidade, a reta, já foi resolvida antes). Tudo em memória, sobre os
+//! ataques e a energia a cada 10 ms das faixas já decodificadas, no tempo do
+//! vídeo (a dublagem já esticada pela velocidade):
 //! 1. Âncoras: os pontos do caminho rápido e as pontas (5 % e 95 %).
-//! 2. Entre âncoras que discordam, bisseção: mede o meio (janela de 20 s, ou
-//!    40 s se o pico sair pouco nítido; as janelas de mais ataques primeiro;
-//!    mediana de 2-3 vizinhas, um valor isolado não é salto). Igual ao da
-//!    esquerda → o salto está à direita; igual ao da direita → à esquerda;
-//!    um terceiro valor → um salto em cada metade.
+//! 2. `search(a, b)` entre âncoras vizinhas: se concordam e estão a até
+//!    `COVER` s, não há salto; senão mede o meio e recursa nas duas metades,
+//!    até o intervalo ter o tamanho de uma janela. Cada medida: janela de
+//!    20 s no ponto, 40 s se sai pouco nítida e, ainda assim, desliza para os
+//!    picos de atividade em volta; vale uma janela muito nítida sozinha ou
+//!    duas que concordam (um valor isolado e fraco não é salto). Medidas
+//!    memorizadas, orçamento que cresce com os saltos achados, com teto.
 //! 3. Com o intervalo do tamanho de uma janela, o quadro do salto sai da
 //!    concordância quadro a quadro com um atraso antes e o outro depois.
 //! 4. Corte no ponto mais quieto da faixa PT da dublagem a ±1 s dele; sem
 //!    ponto quieto, recusa (cortaria fala).
-//! 5. Conferência: os trechos explicam todas as janelas medidas (≤ 0,1 s).
+//! 5. Conferência em laço fechado: mede pontos novos (os mais ativos); um
+//!    resíduo > 0,1 s vira âncora e reabre só aquele intervalo. Por fim, os
+//!    trechos explicam todas as janelas medidas (≤ 0,1 s).
 //!
 //! Convenção dos atrasos (como no `join`): t_dublagem = t_vídeo + atraso;
 //! salto positivo = a dublagem tem conteúdo a mais (corta), negativo = o
@@ -24,8 +30,9 @@
 use crate::mux::{FPS, TOLERANCE, locate};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
+use std::collections::HashMap;
 
-/// janela da bisseção, e a maior quando o pico sai pouco nítido (s)
+/// janela de uma medida, e a maior quando o pico sai pouco nítido (s)
 const WINDOW: f64 = 20.0;
 const WIDE_WINDOW: f64 = 40.0;
 /// busca local em volta do atraso esperado (s): cobre um salto máximo
@@ -38,15 +45,27 @@ const MARGIN: f64 = 12.0;
 /// janelas concordando em 0,1 s (`consensus`), aproveita mais janelas sem
 /// aceitar ruído (duas erradas concordarem por acaso: ~1 % de cada vez).
 pub(crate) const MIN_SCAN_SHARPNESS: f32 = 5.0;
+/// acima desta nitidez uma janela vale sozinha (as erradas do Lazarus
+/// S01E02 não passam de 6,0; folga de 2)
+const SURE_SHARPNESS: f32 = 8.0;
 const MAX_JUMPS: usize = 3;
 const MAX_JUMP: f64 = 10.0;
-/// medidas de janela por conferência (fora as três do caminho rápido)
-const BUDGET: usize = 40;
-/// janelas tentadas por ponto (as de mais ataques da metade central do
-/// intervalo, a meia janela umas das outras)
-const CANDIDATES: usize = 6;
+/// Cobertura: nenhuma lacuna sem medida maior que isto (s). Dois saltos
+/// opostos só passam se ficarem mais perto um do outro que isto e nenhuma
+/// medida cair entre eles.
+const COVER: f64 = 240.0;
+/// Orçamento de janelas medidas: base + 2 por lacuna de cobertura + mais
+/// por salto achado, nunca acima do teto.
+const BUDGET: usize = 30;
+const BUDGET_PER_JUMP: usize = 20;
+const MAX_BUDGET: usize = 120;
+/// lugares tentados por medida: o ponto e os picos de atividade em volta
+const SPOTS: usize = 5;
 /// pontas conferidas além dos pontos do caminho rápido (fração da duração)
 const EDGES: [f64; 2] = [0.05, 0.95];
+/// pontos novos da conferência em laço fechado, e rodadas no máximo
+const VERIFY_POINTS: usize = 6;
+const VERIFY_ROUNDS: usize = 3;
 /// intervalo (s) em que, sem medida confiável no meio, o salto ainda é
 /// procurado quadro a quadro (a concordância quadro a quadro não precisa de
 /// pico nítido)
@@ -231,23 +250,51 @@ pub(crate) fn is_line(points: &[(f64, f64)]) -> bool {
     residual <= TOLERANCE && (slope * span).abs() > TOLERANCE
 }
 
+/// Medida memorizada: centro, janela, palpite e busca, em quadros.
+type Key = (isize, isize, isize, isize);
+
 struct Scan<'a> {
     s: &'a Signals<'a>,
     /// ataques fortes do vídeo acumulados: a atividade de uma janela em O(1)
     busy: Vec<u32>,
-    /// medidas confirmadas por outra (para a conferência)
+    /// limiar de ponto quieto da faixa PT (`QUIET_PERCENTILE`)
+    quiet: f32,
+    memo: HashMap<Key, Option<Probe>>,
+    /// medidas confirmadas (para a conferência)
     probes: Vec<Probe>,
+    /// âncoras e meios medidos pela busca, em ordem
+    marks: Vec<Probe>,
     used: usize,
+    base: usize,
+    /// o orçamento acabou em alguma medida
+    short: bool,
+    /// lacunas de cobertura sem medida possível (aceitas)
+    holes: usize,
+    reopened: usize,
     jumps: Vec<Jump>,
 }
 
+/// O que o detector achou: trechos, janelas confirmadas e quantas mediu.
+pub(crate) struct Found {
+    pub segments: Vec<Segment>,
+    pub probes: Vec<Probe>,
+    pub measures: usize,
+}
+
 impl<'a> Scan<'a> {
-    fn new(s: &'a Signals<'a>) -> Self {
+    fn new(s: &'a Signals<'a>, duration: f64) -> Self {
         let busy = std::iter::once(0).chain(s.video.iter().scan(0u32, |acc, &x| {
             *acc += u32::from(x > BUSY_ONSET);
             Some(*acc)
         })).collect();
-        Self { s, busy, probes: vec![], used: 0, jumps: vec![] }
+        let base = BUDGET + 2 * (duration / COVER).ceil() as usize;
+        let quiet = percentile(s.pt, QUIET_PERCENTILE);
+        Self { s, busy, quiet, memo: HashMap::new(), probes: vec![], marks: vec![], used: 0, base, short: false, holes: 0, reopened: 0, jumps: vec![] }
+    }
+
+    /// Janelas que ainda podem ser medidas: mais quando há saltos, com teto.
+    fn budget(&self) -> usize {
+        (self.base + BUDGET_PER_JUMP * self.jumps.len()).min(MAX_BUDGET)
     }
 
     fn activity(&self, center: f64, len: f64) -> u32 {
@@ -256,96 +303,133 @@ impl<'a> Scan<'a> {
         self.busy[b] - self.busy[a]
     }
 
-    /// Centros de janela na metade central de `lo..hi`: os de mais ataques
-    /// primeiro, a meia janela uns dos outros (conteúdos diferentes).
+    /// Centros de janela em `lo..=hi`: os de mais ataques primeiro, a meia
+    /// janela uns dos outros (conteúdos diferentes).
     fn candidates(&self, lo: f64, hi: f64, len: f64) -> Vec<f64> {
         let duration = self.s.video.len() as f64 / FPS as f64;
-        let quarter = (hi - lo) / 4.0;
-        let (from, to) = ((lo + quarter).max(len / 2.0), (hi - quarter).min(duration - len / 2.0));
+        let (from, to) = (lo.max(len / 2.0), hi.min(duration - len / 2.0));
         let mut all: Vec<f64> = (0..).map(|i| from + f64::from(i)).take_while(|c| *c <= to).collect();
         all.sort_by_key(|c| std::cmp::Reverse(self.activity(*c, len)));
         let mut chosen: Vec<f64> = vec![];
         for c in all {
-            if chosen.len() < CANDIDATES && chosen.iter().all(|x| (x - c).abs() >= len / 2.0) {
+            if chosen.len() < SPOTS && chosen.iter().all(|x| (x - c).abs() >= len / 2.0) {
                 chosen.push(c);
             }
         }
         chosen
     }
 
-    /// Uma medida (conta no orçamento); guarda as confiáveis.
-    fn probe(&mut self, center: f64, len: f64, guess: f64, search: f64) -> Result<Option<Probe>> {
-        if self.used >= BUDGET {
-            bail!("passou de {BUDGET} medidas");
+    /// Onde medir perto de `t`: o próprio ponto, depois os picos de
+    /// atividade de `lo..=hi` (o ponto sem sinal desliza para eles).
+    fn spots(&self, t: f64, lo: f64, hi: f64) -> Vec<f64> {
+        let t = t.clamp(lo, hi);
+        let peaks = self.candidates(lo, hi, WINDOW).into_iter().filter(|c| (c - t).abs() >= WINDOW / 2.0);
+        std::iter::once(t).chain(peaks).take(SPOTS).collect()
+    }
+
+    /// Uma janela (memorizada; a nova conta no orçamento): só as nítidas.
+    fn probe(&mut self, center: f64, len: f64, guess: f64, search: f64) -> Option<Probe> {
+        let key = (frames(center), frames(len), frames(guess), frames(search));
+        if let Some(p) = self.memo.get(&key) {
+            return *p;
+        }
+        if self.used >= self.budget() {
+            self.short = true;
+            return None;
         }
         self.used += 1;
-        Ok(probe(self.s.video, self.s.dub, center - len / 2.0, len, guess, search).filter(|p| p.sharpness >= MIN_SCAN_SHARPNESS))
+        let p = probe(self.s.video, self.s.dub, center - len / 2.0, len, guess, search).filter(|p| p.sharpness >= MIN_SCAN_SHARPNESS);
+        self.memo.insert(key, p);
+        p
     }
 
-    /// O atraso no meio de `lo..hi`: janelas de `len` s, mais ativas
-    /// primeiro (sem nitidez, a próxima ativa); pára em duas que concordam ou
-    /// na mediana de três. Também onde ficaram as que concordaram.
-    fn measure_with(&mut self, lo: f64, hi: f64, guess: f64, search: f64, len: f64) -> Result<Option<(f64, f64, f64)>> {
-        let mut good = vec![];
-        for c in self.candidates(lo, hi, len) {
-            let Some(p) = self.probe(c, len, guess, search)? else { continue };
-            good.push(p);
-            if consensus(&good).is_some() || good.len() >= 3 {
-                break;
+    /// Janela adaptativa no centro `c`: 20 s; se não sai muito nítida, 40 s;
+    /// fica a mais nítida das duas.
+    fn adaptive(&mut self, c: f64, guess: f64, search: f64) -> Option<Probe> {
+        let narrow = self.probe(c, WINDOW, guess, search);
+        if narrow.is_some_and(|p| p.sharpness >= SURE_SHARPNESS) {
+            return narrow;
+        }
+        let wide = self.probe(c, WIDE_WINDOW, guess, search);
+        narrow.into_iter().chain(wide).max_by(|a, b| a.sharpness.total_cmp(&b.sharpness))
+    }
+
+    /// O atraso perto de `t` (centros em `lo..=hi`): uma janela muito nítida
+    /// ou duas que concordam. Também onde ficam as que confirmaram (primeira
+    /// e última).
+    fn measure_at(&mut self, t: f64, lo: f64, hi: f64, guess: f64, search: f64) -> Option<(f64, f64, f64)> {
+        let mut weak: Vec<Probe> = vec![];
+        for c in self.spots(t, lo, hi) {
+            let Some(p) = self.adaptive(c, guess, search) else { continue };
+            let close = if p.sharpness >= SURE_SHARPNESS { Some(vec![p]) } else { consensus(&[weak.as_slice(), &[p]].concat()) };
+            weak.push(p);
+            if let Some(close) = close {
+                self.probes.extend(&close);
+                return Some(summary(&close));
             }
         }
-        let Some(close) = consensus(&good) else { return Ok(None) };
-        // só as que concordaram entram na conferência
-        self.probes.extend(&close);
-        Ok(Some(summary(&close)))
+        None
     }
 
-    /// Como `measure_with`, com janela de 20 s e, sem nitidez, de 40 s.
-    fn measure_near(&mut self, lo: f64, hi: f64, guess: f64, search: f64) -> Result<Option<(f64, f64, f64)>> {
-        if let Some(m) = self.measure_with(lo, hi, guess, search, WINDOW)? {
-            return Ok(Some(m));
-        }
-        self.measure_with(lo, hi, guess, search, WIDE_WINDOW)
+    /// Guarda uma âncora/meio medido, em ordem.
+    fn mark(&mut self, p: Probe) {
+        let i = self.marks.partition_point(|m| m.at < p.at);
+        self.marks.insert(i, p);
     }
 
     /// Pontos do caminho rápido confiáveis + as pontas, em ordem.
-    fn anchors(&mut self, fast: &[Probe], duration: f64) -> Result<Vec<Probe>> {
-        let mut list: Vec<Probe> = fast.to_vec();
+    fn anchors(&mut self, fast: &[Probe], duration: f64) {
         self.probes.extend(fast);
+        fast.iter().for_each(|p| self.mark(*p));
         for m in EDGES.map(|f| duration * f) {
-            let Some(near) = list.iter().min_by(|a, b| (a.at - m).abs().total_cmp(&(b.at - m).abs())) else { break };
+            let Some(near) = self.marks.iter().min_by(|a, b| (a.at - m).abs().total_cmp(&(b.at - m).abs())) else { break };
             let guess = near.offset;
-            if let Some((offset, at, _)) = self.measure_near(m - 2.0 * WIDE_WINDOW, m + 2.0 * WIDE_WINDOW, guess, MARGIN)? {
-                list.push(Probe { at, offset, sharpness: MIN_SCAN_SHARPNESS, len: WINDOW });
+            if let Some((offset, at, _)) = self.measure_at(m, m - WIDE_WINDOW, m + WIDE_WINDOW, guess, MARGIN) {
+                self.mark(Probe { at, offset, sharpness: MIN_SCAN_SHARPNESS, len: WINDOW });
             }
         }
-        list.sort_by(|a, b| a.at.total_cmp(&b.at));
-        Ok(list)
     }
 
-    /// Bisseção entre duas medidas que discordam.
-    fn bisect(&mut self, a: Probe, b: Probe) -> Result<()> {
-        let step = b.offset - a.offset;
+    /// Busca entre duas medidas: concordam e perto (≤ `COVER`) = sem salto;
+    /// senão mede o meio e recursa nas metades, até a janela (`pin`).
+    fn search(&mut self, a: Probe, b: Probe) -> Result<()> {
+        let (step, span) = (b.offset - a.offset, b.at - a.at);
         if step.abs() > MAX_JUMP {
             bail!("salto de {step:+.1} s perto do min {:.0} (máximo {MAX_JUMP:.0} s)", (a.at + b.at) / 120.0);
         }
-        if b.at - a.at <= WINDOW {
+        let agree = step.abs() <= TOLERANCE;
+        if agree && span <= COVER {
+            return Ok(());
+        }
+        if !agree && span <= WINDOW {
             return self.pin(a, b);
         }
-        let measured = self.measure_near(a.at, b.at, (a.offset + b.offset) / 2.0, step.abs() / 2.0 + MARGIN)?;
-        let Some((offset, first, last)) = measured else {
-            if b.at - a.at <= PIN_LIMIT {
-                return self.pin(a, b);
-            }
-            bail!("nenhuma medida confiável entre os min {:.1} e {:.1}", a.at / 60.0, b.at / 60.0);
-        };
+        // o meio, na metade central do intervalo
+        let q = span / 4.0;
+        let measured = self.measure_at(a.at + span / 2.0, a.at + q, b.at - q, (a.offset + b.offset) / 2.0, step.abs() / 2.0 + MARGIN);
+        let Some((offset, first, last)) = measured else { return self.unmeasured(a, b) };
         let mid = |at: f64| Probe { at: at.clamp(a.at, b.at), offset, sharpness: MIN_SCAN_SHARPNESS, len: WINDOW };
-        // igual à esquerda: o salto vem depois da última janela que concordou
-        match ((offset - a.offset).abs() <= TOLERANCE, (offset - b.offset).abs() <= TOLERANCE) {
-            (true, _) => self.bisect(mid(last), b),
-            (_, true) => self.bisect(a, mid(first)),
-            _ => self.bisect(a, mid(first)).and_then(|()| self.bisect(mid(last), b)),
+        let (m0, m1) = (mid(first), mid(last));
+        self.mark(m0);
+        self.mark(m1);
+        // à esquerda da primeira janela que confirmou o meio, entre elas e à direita da última
+        self.search(a, m0)?;
+        self.search(m0, m1)?;
+        self.search(m1, b)
+    }
+
+    /// Nada medido no meio de `a..b`: lacuna aceita se concordam; senão o
+    /// quadro a quadro em intervalo curto, ou recusa com o motivo.
+    fn unmeasured(&mut self, a: Probe, b: Probe) -> Result<()> {
+        if (b.offset - a.offset).abs() <= TOLERANCE {
+            self.holes += 1;
+            return Ok(());
         }
+        if b.at - a.at <= PIN_LIMIT {
+            return self.pin(a, b);
+        }
+        let why = if self.short { format!(" (acabou o orçamento de {} medidas)", self.budget()) } else { String::new() };
+        bail!("nenhuma medida confiável entre os min {:.1} e {:.1}{why}", a.at / 60.0, b.at / 60.0)
     }
 
     /// O quadro exato do salto entre `a` e `b`.
@@ -360,7 +444,12 @@ impl<'a> Scan<'a> {
         let gap = (from - to).max(0) as usize;
         let k = changepoint(self.s, k0, k1, from, to, gap).context("trecho curto demais para achar o salto")?;
         if uncertainty(self.s, k, gap, from, to) > MAX_UNCERTAIN {
-            bail!("o salto de {:+.2} s fica em algum ponto entre {} e {}, sem som em comum em volta para localizar (só falas)", b.offset - a.offset, clock(a.at), clock(b.at));
+            bail!(
+                "o salto de {:+.2} s fica em algum ponto entre {} e {}, sem som em comum em volta para localizar (só falas; sem legenda para ancorar)",
+                b.offset - a.offset,
+                clock(a.at),
+                clock(b.at)
+            );
         }
         let secs = |f: isize| f as f64 / FPS as f64;
         self.jumps.push(Jump { at: secs(k as isize), from: secs(from), to: secs(to) });
@@ -370,34 +459,87 @@ impl<'a> Scan<'a> {
     /// Onde cortar o salto `j`: o ponto a ±1 s mais quieto da faixa PT da
     /// dublagem dos dois lados da emenda (os 30 ms antes de onde ela pára e
     /// os 30 ms de onde recomeça; o trecho cortado não importa).
-    fn quiet_cut(&self, j: &Jump, threshold: f32) -> Result<f64> {
+    fn quiet_cut(&self, j: &Jump) -> Result<f64> {
         let (stop, resume) = (frames(j.from), frames(j.from + (j.to - j.from).max(0.0)));
         let level = |k: isize| self.s.pt.get(k.max(0) as usize).copied().unwrap_or(f32::MAX);
         // o que fica dos dois lados da emenda: o fim antes dela e o começo depois
         let cost = |k: isize| (0..=CUT_GUARD).map(|g| level(k + stop - 1 - g).max(level(k + resume + g))).fold(f32::MIN, f32::max);
         let (lo, hi) = (frames(j.at - CUT_RADIUS), frames(j.at + CUT_RADIUS));
         let best = (lo..=hi).min_by(|a, b| cost(*a).total_cmp(&cost(*b))).context("salto fora do vídeo")?;
-        if cost(best) > threshold {
+        if cost(best) > self.quiet {
             bail!(
                 "o salto de {:+.2} s no min {:.1} cai em som contínuo na dublagem (energia {:.1} > {:.1}): cortaria fala",
                 j.to - j.from,
                 j.at / 60.0,
                 cost(best),
-                threshold
+                self.quiet
             );
         }
         Ok(best as f64 / FPS as f64)
     }
 
     /// Os trechos (atrasos no tempo do vídeo), cortes em pontos quietos.
-    fn segments(&mut self, first: f64) -> Result<Vec<Segment>> {
+    fn segments(&mut self) -> Result<Vec<Segment>> {
         self.jumps.sort_by(|a, b| a.at.total_cmp(&b.at));
-        let threshold = percentile(self.s.pt, QUIET_PERCENTILE);
+        let first = self.marks.first().context("pontos confiáveis de menos")?.offset;
         let mut list = vec![Segment { start_video_s: 0.0, offset_s: first }];
         for j in &self.jumps {
-            list.push(Segment { start_video_s: self.quiet_cut(j, threshold)?, offset_s: j.to });
+            list.push(Segment { start_video_s: self.quiet_cut(j)?, offset_s: j.to });
         }
         Ok(list)
+    }
+
+    /// Pontos novos da conferência: em cada fatia entre a primeira e a
+    /// última âncora, o centro mais ativo longe dos cortes.
+    fn checkpoints(&self, segments: &[Segment]) -> Vec<f64> {
+        let (Some(lo), Some(hi)) = (self.marks.first(), self.marks.last()) else { return vec![] };
+        let slice = (hi.at - lo.at) / VERIFY_POINTS as f64;
+        let far = |c: &f64| segment_at(segments, *c, WINDOW + CUT_RADIUS).is_some();
+        let best = |i: usize| {
+            let from = lo.at + slice * i as f64 + WINDOW / 2.0;
+            let grid = (0..).map(move |k| from + f64::from(k)).take_while(move |c| *c <= from + slice - WINDOW);
+            grid.filter(&far).max_by_key(|c| self.activity(*c, WINDOW))
+        };
+        (0..VERIFY_POINTS).filter_map(best).collect()
+    }
+
+    /// Mede o ponto `t` da conferência; se o atraso foge do trecho, as
+    /// janelas que confirmaram (primeira e última) viram âncoras.
+    fn residual(&mut self, segments: &[Segment], t: f64) -> Option<(Probe, Probe)> {
+        let expected = segments[segment_at(segments, t, WINDOW + CUT_RADIUS)?].offset_s;
+        let (offset, first, last) = self.measure_at(t, t - WINDOW / 2.0, t + WINDOW / 2.0, expected, MARGIN)?;
+        let at = |at: f64| Probe { at, offset, sharpness: MIN_SCAN_SHARPNESS, len: WINDOW };
+        ((offset - expected).abs() > TOLERANCE).then(|| (at(first), at(last)))
+    }
+
+    /// Reabre só o intervalo entre as âncoras vizinhas de `first..last`:
+    /// tira os saltos achados nele e busca de novo dos dois lados.
+    fn reopen(&mut self, first: Probe, last: Probe) -> Result<()> {
+        self.reopened += 1;
+        let left = self.marks.iter().rev().find(|m| m.at < first.at).copied();
+        let right = self.marks.iter().find(|m| m.at > last.at).copied();
+        let (lo, hi) = (left.map_or(f64::MIN, |m| m.at), right.map_or(f64::MAX, |m| m.at));
+        self.jumps.retain(|j| j.at < lo || j.at > hi);
+        self.mark(first);
+        self.mark(last);
+        if let Some(l) = left {
+            self.search(l, first)?;
+        }
+        right.map_or(Ok(()), |r| self.search(last, r))
+    }
+
+    /// Trechos, conferidos em laço fechado: os pontos novos com resíduo
+    /// reabrem seus intervalos até nenhum sobrar.
+    fn close_loop(&mut self) -> Result<Vec<Segment>> {
+        for _ in 0..VERIFY_ROUNDS {
+            let segments = self.segments()?;
+            let off: Vec<(Probe, Probe)> = self.checkpoints(&segments).into_iter().filter_map(|t| self.residual(&segments, t)).collect();
+            if off.is_empty() {
+                return Ok(segments);
+            }
+            off.into_iter().try_for_each(|(first, last)| self.reopen(first, last))?;
+        }
+        bail!("a conferência ainda acha atraso fora dos trechos depois de {VERIFY_ROUNDS} rodadas")
     }
 
     /// Conferência virtual: cada janela confiável longe dos cortes bate com o
@@ -416,6 +558,19 @@ impl<'a> Scan<'a> {
             None => Ok(()),
         }
     }
+
+    /// Âncoras, busca entre vizinhas (todas: cobertura), laço fechado.
+    fn run(&mut self, fast: &[Probe], duration: f64) -> Result<Vec<Segment>> {
+        self.anchors(fast, duration);
+        if self.marks.len() < 2 {
+            bail!("pontos confiáveis de menos");
+        }
+        let anchors = self.marks.clone();
+        anchors.windows(2).try_for_each(|w| self.search(w[0], w[1]))?;
+        let segments = self.close_loop()?;
+        self.verify(&segments)?;
+        Ok(segments)
+    }
 }
 
 /// O trecho em que `at` cai, longe (`guard` s + o tamanho do salto) dos cortes.
@@ -426,21 +581,21 @@ fn segment_at(segments: &[Segment], at: f64, guard: f64) -> Option<usize> {
 }
 
 /// Procura os saltos a partir dos pontos do caminho rápido (`fast`, os
-/// confiáveis). Devolve os trechos (atrasos no tempo do vídeo) e as janelas
-/// confiáveis medidas.
-pub(crate) fn scan(s: &Signals, fast: &[Probe], duration: f64) -> Result<(Vec<Segment>, Vec<Probe>)> {
-    let mut sc = Scan::new(s);
-    let anchors = sc.anchors(fast, duration)?;
-    if anchors.len() < 2 {
-        bail!("pontos confiáveis de menos");
-    }
-    for w in anchors.windows(2).filter(|w| (w[1].offset - w[0].offset).abs() > TOLERANCE) {
-        sc.bisect(w[0], w[1])?;
-    }
-    let segments = sc.segments(anchors[0].offset)?;
-    sc.verify(&segments)?;
-    tracing::info!("detector de saltos: {} medidas de janela, {} confirmadas", sc.used, sc.probes.len());
-    Ok((segments, sc.probes))
+/// confiáveis), também quando eles concordam (cobertura). Devolve os
+/// trechos (atrasos no tempo do vídeo), as janelas confiáveis e quantas
+/// janelas mediu.
+pub(crate) fn scan(s: &Signals, fast: &[Probe], duration: f64) -> Result<Found> {
+    let mut sc = Scan::new(s, duration);
+    let segments = sc.run(fast, duration)?;
+    tracing::info!(
+        "detector de saltos: {} medidas de janela (orçamento {}), {} confirmadas, {} lacunas sem medida, {} reaberturas",
+        sc.used,
+        sc.budget(),
+        sc.probes.len(),
+        sc.holes,
+        sc.reopened
+    );
+    Ok(Found { segments, probes: sc.probes, measures: sc.used })
 }
 
 /// Pedaços da dublagem para a junção (`join`), no tempo dela já na
@@ -505,5 +660,81 @@ mod tests {
         assert!((dub_to_video(503.67, &s, 1.0) - 500.0).abs() < 1e-9);
         // dentro do trecho cortado: gruda no corte
         assert!((dub_to_video(483.3, &s, 1.0) - 480.0).abs() < 1e-9);
+    }
+
+    /// `n` ataques normalizados de energia sorteada (3-9, log) a cada 10 ms.
+    fn noisy(n: usize, seed: u32) -> Vec<f32> {
+        let mut x = seed;
+        let energy: Vec<f32> = (0..=n)
+            .map(|_| {
+                x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                3.0 + 6.0 * ((x >> 16) & 0xffff) as f32 / 65535.0
+            })
+            .collect();
+        crate::mux::onsets(&energy)
+    }
+
+    fn anchor(at: f64, offset: f64) -> Probe {
+        Probe { at, offset, sharpness: 20.0, len: 120.0 }
+    }
+
+    #[test]
+    fn weak_point_slides_to_activity() {
+        // dublagem 3 s adiante; vídeo e dublagem sem nenhum ataque a ±30 s do min 5
+        let mut video = noisy(60_000, 1);
+        video[27_000..33_000].iter_mut().for_each(|x| *x = 0.0);
+        let dub: Vec<f32> = noisy(300, 2).into_iter().chain(video.iter().copied()).collect();
+        let s = Signals { video: &video, dub: &dub, pt: &dub };
+        let mut sc = Scan::new(&s, 600.0);
+        let (offset, first, last) = sc.measure_at(300.0, 240.0, 360.0, 3.0, MARGIN).unwrap();
+        assert!((offset - 3.0).abs() < 0.011, "{offset}");
+        // nem 20 s nem 40 s no ponto: a medida veio de fora do silêncio
+        assert!((first - 300.0).abs() >= 30.0 && (last - 300.0).abs() >= 30.0, "{first} {last}");
+        // memorizada: medir de novo não gasta janela
+        let used = sc.used;
+        assert_eq!(sc.measure_at(300.0, 240.0, 360.0, 3.0, MARGIN).map(|m| m.0), Some(offset));
+        assert_eq!(sc.used, used);
+    }
+
+    #[test]
+    fn verification_reopens_the_interval() {
+        // +0,6 s no s 500 e −0,6 s no s 560, entre âncoras que concordam a
+        // menos que a cobertura (a busca não mede ali); o trecho entre os
+        // saltos é o mais ativo, e a conferência cai nele
+        let mut video = noisy(80_000, 1);
+        video[50_500..55_500].iter_mut().for_each(|x| *x *= 3.0);
+        let mut dub: Vec<f32> = noisy(300, 2);
+        dub.extend(&video[..50_000]);
+        dub.extend(noisy(60, 3));
+        dub.extend(&video[50_000..56_000]);
+        dub.extend(&video[56_060..]);
+        let mut pt = dub.clone();
+        pt[50_300 - 50..50_360 + 50].iter_mut().for_each(|x| *x = -9.0);
+        pt[56_360 - 50..56_360 + 110].iter_mut().for_each(|x| *x = -9.0);
+        let s = Signals { video: &video, dub: &dub, pt: &pt };
+        let mut sc = Scan::new(&s, 800.0);
+        let segments = sc.run(&[anchor(450.0, 3.0), anchor(650.0, 3.0)], 800.0).unwrap();
+        assert!(sc.reopened >= 1, "{segments:?}");
+        let truth = [(0.0, 3.0), (500.0, 3.6), (560.0, 3.0)];
+        assert_eq!(segments.len(), 3, "{segments:?}");
+        assert!(segments.iter().zip(truth).all(|(s, (at, o))| (s.start_video_s - at).abs() <= 1.0 && (s.offset_s - o).abs() < 0.011), "{segments:?}");
+    }
+
+    #[test]
+    fn budget_grows_with_jumps_and_has_a_ceiling() {
+        // dublagem sem relação com o vídeo: nada mede, o orçamento acaba
+        let (video, dub) = (noisy(60_000, 1), noisy(60_000, 9));
+        let s = Signals { video: &video, dub: &dub, pt: &dub };
+        let mut sc = Scan::new(&s, 600.0);
+        assert_eq!(sc.budget(), BUDGET + 2 * 3);
+        let err = sc.run(&[anchor(100.0, 3.0), anchor(500.0, 4.0)], 600.0).unwrap_err();
+        assert!(sc.used <= sc.budget(), "{} {}", sc.used, sc.budget());
+        assert!(format!("{err:#}").contains("nenhuma medida confiável"), "{err:#}");
+        // cada salto achado libera mais janelas, nunca acima do teto
+        sc.jumps = vec![Jump { at: 0.0, from: 0.0, to: 0.0 }; 10];
+        assert_eq!(sc.budget(), MAX_BUDGET);
+        // gastas todas, uma janela nova não é medida
+        sc.used = sc.budget();
+        assert!(sc.probe(50.0, WINDOW, 0.0, MARGIN).is_none() && sc.short);
     }
 }

@@ -331,9 +331,15 @@ fn refusal(points: &[Point]) -> String {
 }
 
 /// A sincronia a partir das energias: caminho rápido (três pontos que
-/// concordam, em alguma velocidade), senão o detector de saltos na
-/// velocidade em que dois pontos concordam (ou na mesma).
+/// concordam, em alguma velocidade, conferidos pela cobertura do detector),
+/// senão o detector de saltos na velocidade em que dois pontos concordam (ou
+/// na mesma).
 pub(crate) fn sync_report(e: &Energies, vdur: f64, ddur: f64) -> Result<SyncReport> {
+    sync_counted(e, vdur, ddur).map(|(r, _)| r)
+}
+
+/// Como `sync_report`, com quantas janelas o detector mediu.
+fn sync_counted(e: &Energies, vdur: f64, ddur: f64) -> Result<(SyncReport, usize)> {
     let video = onsets(&e.video);
     let mut tried = vec![];
     for speed in speeds(ddur / vdur) {
@@ -341,7 +347,7 @@ pub(crate) fn sync_report(e: &Energies, vdur: f64, ddur: f64) -> Result<SyncRepo
         let points: Vec<Point> = fast.iter().map(|(at, p)| point(*at, p, speed)).collect();
         info!("sincronia (velocidade {speed:.5}): {points:?}");
         if let Some(offset) = agree(&points) {
-            return Ok(SyncReport::fixed(offset, speed, points));
+            return covered(e, &video, vdur, (speed, offset), points, &sharp(fast));
         }
         tried.push((speed, points, fast));
     }
@@ -352,19 +358,36 @@ pub(crate) fn sync_report(e: &Energies, vdur: f64, ddur: f64) -> Result<SyncRepo
     }
     let pick = tried.iter().position(|(_, p, _)| has_pair(p)).unwrap_or(0);
     let (speed, points, fast) = tried.swap_remove(pick);
-    let sharp: Vec<Probe> = fast.into_iter().map(|(_, p)| p).filter(|p| p.sharpness >= MIN_SHARPNESS).collect();
-    scan_jumps(e, &video, vdur, speed, points, &sharp).map_err(|err| anyhow::anyhow!("{why}; detector de saltos: {err:#}"))
+    scan_jumps(e, &video, vdur, speed, points, &sharp(fast)).map_err(|err| anyhow::anyhow!("{why}; detector de saltos: {err:#}"))
+}
+
+/// Os pontos do caminho rápido confiáveis.
+fn sharp(fast: Vec<(f64, Probe)>) -> Vec<Probe> {
+    fast.into_iter().map(|(_, p)| p).filter(|p| p.sharpness >= MIN_SHARPNESS).collect()
+}
+
+/// Os três pontos concordam: a cobertura do detector confere os vãos entre
+/// eles (saltos opostos se cancelam). Nada achado = o atraso fixo de sempre.
+fn covered(e: &Energies, video: &[f32], vdur: f64, (speed, offset): (f64, f64), points: Vec<Point>, fast: &[Probe]) -> Result<(SyncReport, usize)> {
+    let (report, measures) = scan_jumps(e, video, vdur, speed, points.clone(), fast)
+        .map_err(|err| anyhow::anyhow!("os três pontos concordam ({}), mas a cobertura do detector de saltos recusou: {err:#}", describe(offset)))?;
+    if report.segments.len() > 1 {
+        return Ok((report, measures));
+    }
+    Ok((SyncReport::fixed(offset, speed, points), measures))
 }
 
 /// O detector de saltos (`syncscan`) na velocidade `speed`.
-fn scan_jumps(e: &Energies, video: &[f32], vdur: f64, speed: f64, points: Vec<Point>, fast: &[Probe]) -> Result<SyncReport> {
+fn scan_jumps(e: &Energies, video: &[f32], vdur: f64, speed: f64, points: Vec<Point>, fast: &[Probe]) -> Result<(SyncReport, usize)> {
     let (dub, pt) = (onsets(&stretch(&e.dub, speed)), stretch(&e.pt, speed));
     let signals = crate::syncscan::Signals { video, dub: &dub, pt: &pt };
-    let (found, probes) = crate::syncscan::scan(&signals, fast, vdur)?;
+    let found = crate::syncscan::scan(&signals, fast, vdur)?;
     // atrasos em segundos da dublagem, como o `offset`
-    let segments: Vec<Segment> = found.iter().map(|s| Segment { start_video_s: s.start_video_s, offset_s: speed * s.offset_s }).collect();
-    info!("sincronia por trechos (velocidade {speed:.5}, {} medidas confirmadas): {}", probes.len(), describe_segments(&segments));
-    Ok(SyncReport { offset: segments[0].offset_s, speed, points, segments })
+    let segments: Vec<Segment> = found.segments.iter().map(|s| Segment { start_video_s: s.start_video_s, offset_s: speed * s.offset_s }).collect();
+    if segments.len() > 1 {
+        info!("sincronia por trechos (velocidade {speed:.5}, {} medidas confirmadas): {}", found.probes.len(), describe_segments(&segments));
+    }
+    Ok((SyncReport { offset: segments[0].offset_s, speed, points, segments }, found.measures))
 }
 
 /// Os trechos, em palavras (para o registro e os testes).
@@ -1432,27 +1455,58 @@ mod tests {
     /// (negativo: a menos) a partir do segundo `at` do vídeo. `quiet`: a
     /// faixa PT tem uma pausa no corte.
     fn jumped(at: usize, extra: isize, quiet: bool) -> (Energies, f64, f64) {
-        let video = noise(60_000, 1);
-        let (j, x) = (at * FPS, extra.unsigned_abs());
+        cuts(600, &[(at, extra)], quiet)
+    }
+
+    /// Como `jumped`, com vídeo de `secs` s e vários saltos (em ordem):
+    /// (segundo do vídeo, centésimos a mais na dublagem, negativo = a menos).
+    fn cuts(secs: usize, jumps: &[(usize, isize)], quiet: bool) -> (Energies, f64, f64) {
+        let video = noise(secs * FPS, 1);
         let mut dub = noise(300, 2);
-        dub.extend(&video[..j]);
-        if extra > 0 {
-            dub.extend(noise(x, 3));
+        let (mut from, mut seams) = (0, vec![]);
+        for &(at, extra) in jumps {
+            let (j, x) = (at * FPS, extra.unsigned_abs());
+            dub.extend(&video[from..j]);
+            seams.push((dub.len(), x));
+            if extra > 0 {
+                dub.extend(noise(x, 3));
+            }
+            from = j + if extra < 0 { x } else { 0 };
         }
-        dub.extend(&video[j + if extra < 0 { x } else { 0 }..]);
+        dub.extend(&video[from..]);
         let mut pt = dub.clone();
-        if quiet {
-            pt[j + 300 - 50..j + 300 + x + 50].iter_mut().for_each(|e| *e = 0.0);
+        for (k, x) in seams.into_iter().filter(|_| quiet) {
+            pt[k - 50..k + x + 50].iter_mut().for_each(|e| *e = 0.0);
         }
         let ddur = dub.len() as f64 / FPS as f64;
-        (Energies { video, dub, pt }, 600.0, ddur)
+        (Energies { video, dub, pt }, secs as f64, ddur)
     }
 
     #[test]
     fn fast_path_keeps_a_fixed_delay() {
         let (e, vdur, ddur) = jumped(300, 0, false);
-        let r = sync_report(&e, vdur, ddur).unwrap();
+        let (r, measures) = sync_counted(&e, vdur, ddur).unwrap();
         assert!((r.offset - 3.0).abs() < 0.011 && r.speed == 1.0, "{r:?}");
+        // o mesmo relatório de antes da cobertura: atraso fixo, os três pontos
+        let fast = fast_probes(&onsets(&e.video), &onsets(&e.dub), vdur);
+        let points: Vec<Point> = fast.iter().map(|(at, p)| point(*at, p, 1.0)).collect();
+        assert_eq!(format!("{r:?}"), format!("{:?}", SyncReport::fixed(agree(&points).unwrap(), 1.0, points)));
+        // tudo concorda: pára cedo (pontas + conferência)
+        assert!(measures <= 12, "{measures}");
+    }
+
+    #[test]
+    fn coverage_finds_opposite_jumps_between_agreeing_points() {
+        // +0,6 s no min 6:40 e −0,6 s no min 10:20 (220 s, menos que a
+        // cobertura): os pontos de 20/50/80 % medem todos 3 s; o meio do vão
+        // de 7 min entre os dois primeiros cai entre os saltos
+        let (e, vdur, ddur) = cuts(1440, &[(400, 60), (620, -60)], true);
+        let (r, measures) = sync_counted(&e, vdur, ddur).unwrap();
+        assert_eq!(r.points.iter().filter(|p| (p.offset - 3.0).abs() < 0.011).count(), 3, "{r:?}");
+        assert_eq!(r.segments.len(), 3, "{r:?}");
+        let truth = [(0.0, 3.0), (400.0, 3.6), (620.0, 3.0)];
+        assert!(r.segments.iter().zip(truth).all(|(s, (at, o))| (s.start_video_s - at).abs() <= 1.0 && (s.offset_s - o).abs() < 0.011), "{r:?}");
+        assert!(measures <= 120, "{measures}");
     }
 
     #[test]
@@ -1580,7 +1634,12 @@ mod tests {
 
     /// Trechos achados × verdade: atrasos a ±0,1 s, posição do corte a ±1 s.
     fn segments_match(r: &SyncReport, truth: &[(f64, f64)]) -> bool {
-        r.segments.len() == truth.len() && r.segments.iter().zip(truth).all(|(s, (at, o))| (s.start_video_s - at).abs() <= 1.0 && (s.offset_s - o).abs() <= 0.1)
+        segments_near(r, truth, 1.0)
+    }
+
+    /// Como `segments_match`, com o corte a ±`secs` s.
+    fn segments_near(r: &SyncReport, truth: &[(f64, f64)], secs: f64) -> bool {
+        r.segments.len() == truth.len() && r.segments.iter().zip(truth).all(|(s, (at, o))| (s.start_video_s - at).abs() <= secs && (s.offset_s - o).abs() <= 0.1)
     }
 
     // Os casos de verdade conhecida (gerados com ffmpeg a partir do PT real do
@@ -1591,12 +1650,18 @@ mod tests {
     fn detects_jumps_in_real_audio() {
         let vdur: f64 = 1435.968;
         let mut failed = vec![];
-        for (case, ddur) in [("c_fast", 1438.968f64), ("c_drift", 1380.159), ("c_pos", 1439.638), ("c_neg", 1437.468), ("c_two", 1438.138), ("c_speech", 1439.638), ("c_dialog", 1439.638), ("c_noise", 1438.968)] {
+        for (case, ddur) in [("c_fast", 1438.968f64), ("c_drift", 1380.159), ("c_pos", 1439.638), ("c_neg", 1437.468), ("c_two", 1438.138), ("c_speech", 1439.638), ("c_dialog", 1439.638), ("c_noise", 1438.968), ("c_pair", 1438.968)] {
             let t0 = std::time::Instant::now();
             let e = decode_local(&laz("e02_jpn.wav"), &laz(&format!("{case}.wav")), vdur.max(ddur) + 1.0);
             let decoded = t0.elapsed().as_secs_f64();
-            let r = sync_report(&e, vdur, ddur);
-            eprintln!("{case}: decodificado {decoded:.1} s, detecção {:.2} s → {}", t0.elapsed().as_secs_f64() - decoded, r.as_ref().map_or_else(|e| format!("{e:#}"), |r| format!("{r:?}")));
+            let counted = sync_counted(&e, vdur, ddur);
+            let measures = counted.as_ref().map_or(0, |(_, n)| *n);
+            let r = counted.map(|(r, _)| r);
+            eprintln!(
+                "{case}: decodificado {decoded:.1} s, detecção {:.2} s, {measures} janelas → {}",
+                t0.elapsed().as_secs_f64() - decoded,
+                r.as_ref().map_or_else(|e| format!("{e:#}"), |r| r.segments.iter().map(|s| format!("{:+.2} s desde {:.2} s", s.offset_s, s.start_video_s)).collect::<Vec<_>>().join("; "))
+            );
             let msg = r.as_ref().err().map(|e| format!("{e:#}")).unwrap_or_default();
             let ok = match case {
                 "c_fast" => r.as_ref().is_ok_and(|r| (r.offset - 3.0).abs() <= 0.1),
@@ -1607,6 +1672,11 @@ mod tests {
                 // verdade: atrasos 3,0 (+0,01 do próprio E02) → 3,67 em 6:23,55; → −1,5 em 11:06,6
                 "c_pos" => r.as_ref().is_ok_and(|r| segments_match(r, &[(0.0, 3.0), (383.55, 3.67)])),
                 "c_neg" => r.as_ref().is_ok_and(|r| segments_match(r, &[(0.0, 3.0), (666.6, 1.5)])),
+                // +0,6 s em 6:23,55 e −0,6 s em 9:51,7 (208 s depois, menos que a
+                // cobertura): os três pontos concordam. O −0,6 s cai numa pausa
+                // seguida de fala sem som em comum: o quadro a quadro só o põe
+                // em 9:54,2 (incerteza de até 4 s, `MAX_UNCERTAIN`)
+                "c_pair" => r.as_ref().is_ok_and(|r| segments_near(r, &[(0.0, 3.0), (383.55, 3.6), (591.7, 3.0)], 4.0)),
                 _ => r.as_ref().is_ok_and(|r| segments_match(r, &[(0.0, 3.0), (383.55, 3.67), (666.6, 2.17)])),
             };
             if !ok {
@@ -1628,7 +1698,7 @@ mod tests {
     fn joined_segments_resync_with_local_ffmpeg() {
         let vdur: f64 = 1435.968;
         let pt = Track { n: 0, lang: "por".into(), title: String::new(), channels: 1 };
-        for (case, ddur) in [("c_pos", 1439.638f64), ("c_neg", 1437.468), ("c_two", 1438.138), ("c_drift", 1380.159), ("c_fast", 1438.968)] {
+        for (case, ddur) in [("c_pos", 1439.638f64), ("c_neg", 1437.468), ("c_two", 1438.138), ("c_drift", 1380.159), ("c_fast", 1438.968), ("c_pair", 1438.968)] {
             let e = decode_local(&laz("e02_jpn.wav"), &laz(&format!("{case}.wav")), vdur.max(ddur) + 1.0);
             let sync = sync_report(&e, vdur, ddur).unwrap();
             let out = std::env::temp_dir().join(format!("anubis-juntado-{case}.wav")).to_string_lossy().into_owned();

@@ -330,6 +330,31 @@ pub struct Candidate {
     pub(crate) raw: Value,
 }
 
+/// Quantas versões tiveram as faixas conferidas (Anime Tosho): `pending` > 0
+/// é "não sei", nunca "não tem".
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Coverage {
+    pub(crate) asked: usize,
+    pub(crate) pending: usize,
+}
+
+impl Coverage {
+    fn of(look: &Lookup) -> Self {
+        Self { asked: look.asked, pending: look.pending.len() }
+    }
+
+    /// "faixas pendentes: X de Y consultadas" (X: as que responderam).
+    pub(crate) fn note(&self) -> String {
+        format!("faixas pendentes: {} de {} consultadas", self.asked - self.pending, self.asked)
+    }
+}
+
+/// As dublagens achadas e se as faixas foram todas conferidas.
+pub(crate) struct Dubs {
+    pub(crate) list: Vec<Candidate>,
+    pub(crate) coverage: Coverage,
+}
+
 pub enum Started {
     /// pronto para o player (baixando ou já na biblioteca)
     Ready,
@@ -1734,7 +1759,7 @@ impl Orchestrator {
                 let ep = sonarr.episode(arr_id).await?;
                 let series = sonarr.series_by_id(ep["seriesId"].as_i64().unwrap_or(0)).await?;
                 let list = match &self.prowlarr {
-                    Some(p) => candidates(self.prowlarr_episode(p, &series, arr_id, ep["seasonNumber"].as_i64().unwrap_or(0), ep["episodeNumber"].as_i64().unwrap_or(0), always_dht).await?),
+                    Some(p) => candidates(self.prowlarr_episode(p, &series, arr_id, ep["seasonNumber"].as_i64().unwrap_or(0), ep["episodeNumber"].as_i64().unwrap_or(0), always_dht).await?.0),
                     None => candidates(sonarr.releases(&format!("episodeId={arr_id}")).await?),
                 };
                 (list, series)
@@ -1758,7 +1783,7 @@ impl Orchestrator {
         sonarr.set_series_monitored(series_id).await?;
         sonarr.monitor_episodes(&[episode_id]).await?;
         if let Some(p) = &self.prowlarr {
-            let mut list = candidates(self.prowlarr_episode(p, &series, episode_id, s, e, false).await?);
+            let mut list = candidates(self.prowlarr_episode(p, &series, episode_id, s, e, false).await?.0);
             original_or_portuguese(&mut list, original_language(&series));
             // a ordem do "assistir": dublada antes, avulso antes de pacote
             for c in list.iter().filter(|c| !c.rejected).take(3) {
@@ -1809,7 +1834,7 @@ impl Orchestrator {
             }
         }
         for (s, (e, episode_id)) in first.into_iter().take(MAX_SEASONS) {
-            let mut list = candidates(self.prowlarr_episode(p, &series, episode_id, s, e, false).await?);
+            let mut list = candidates(self.prowlarr_episode(p, &series, episode_id, s, e, false).await?.0);
             original_or_portuguese(&mut list, original_language(&series));
             for c in list.iter().filter(|c| !c.rejected && c.pack).take(2) {
                 match self.push_to_sonarr(&series, c).await {
@@ -1864,25 +1889,28 @@ impl Orchestrator {
     /// fontes, com a DHT sempre consultada. Só o áudio interessa: fora as de
     /// áudio ruim e o melhor áudio primeiro, depois as com fontes, depois as
     /// menores (`dubrank.rs`; sem teto de tamanho).
-    pub(crate) async fn dub_sources(&self, kind: Kind, arr_id: i64) -> Result<Vec<Candidate>> {
-        let raw = match kind {
+    /// `coverage`: faixas que ficaram sem resposta (anime) — sem dublagem com
+    /// faixas pendentes é "não sei", não "nenhuma".
+    pub(crate) async fn dub_sources(&self, kind: Kind, arr_id: i64) -> Result<Dubs> {
+        let (raw, coverage) = match kind {
             Kind::Movie => {
                 let radarr = self.radarr.as_ref().context("Radarr não configurado")?;
-                self.movie_releases_raw(&radarr.get_json(&format!("movie/{arr_id}")).await?, true).await?
+                (self.movie_releases_raw(&radarr.get_json(&format!("movie/{arr_id}")).await?, true).await?, Coverage::default())
             }
-            _ => {
-                let sonarr = self.sonarr.as_ref().context("Sonarr não configurado")?;
-                let ep = sonarr.episode(arr_id).await?;
-                let (s, e) = (ep["seasonNumber"].as_i64().unwrap_or(0), ep["episodeNumber"].as_i64().unwrap_or(0));
-                match &self.prowlarr {
-                    Some(p) => self.prowlarr_episode(p, &sonarr.series_by_id(ep["seriesId"].as_i64().unwrap_or(0)).await?, arr_id, s, e, true).await?,
-                    None => sonarr.releases(&format!("episodeId={arr_id}")).await?,
-                }
-            }
+            _ => self.episode_dub_releases(arr_id).await?,
         };
         let mut list: Vec<Candidate> = all_candidates(raw).into_iter().filter(|c| c.portuguese() && !crate::dubrank::bad_audio(&c.quality, &c.title)).collect();
         crate::dubrank::sort_dubs(&mut list);
-        Ok(list)
+        Ok(Dubs { list, coverage })
+    }
+
+    /// As versões cruas de um episódio para a busca de dublagem (DHT sempre).
+    async fn episode_dub_releases(&self, arr_id: i64) -> Result<(Vec<Value>, Coverage)> {
+        let sonarr = self.sonarr.as_ref().context("Sonarr não configurado")?;
+        let ep = sonarr.episode(arr_id).await?;
+        let (s, e) = (ep["seasonNumber"].as_i64().unwrap_or(0), ep["episodeNumber"].as_i64().unwrap_or(0));
+        let Some(p) = &self.prowlarr else { return Ok((sonarr.releases(&format!("episodeId={arr_id}")).await?, Coverage::default())) };
+        self.prowlarr_episode(p, &sonarr.series_by_id(ep["seriesId"].as_i64().unwrap_or(0)).await?, arr_id, s, e, true).await
     }
 
     /// Busca (sem travar o vídeo) a melhor dublagem avulsa de `job` — primeiro
@@ -1896,15 +1924,16 @@ impl Orchestrator {
             info!("{}: dublagem avulsa do cache (sem buscar nos indexadores)", job.info.title);
             return DubChase::Found(ChasedDub { file: path, title: cached.source_title, download: None });
         }
-        let list = match self.dub_sources(job.info.kind, job.info.arr_id).await {
-            Ok(l) => l,
+        let dubs = match self.dub_sources(job.info.kind, job.info.arr_id).await {
+            Ok(d) => d,
             Err(e) => {
                 warn!("{}: busca de dublagem avulsa: {e:#}", job.info.title);
                 return DubChase::None;
             }
         };
-        let Some(c) = list.first() else {
-            info!("{}: nenhuma dublagem avulsa nas fontes", job.info.title);
+        let Some(c) = dubs.list.first() else {
+            let why = if dubs.coverage.pending > 0 { dubs.coverage.note() } else { "nenhuma dublagem avulsa nas fontes".into() };
+            info!("{}: {why}", job.info.title);
             return DubChase::None;
         };
         match self.download_dub(c, job.info.kind, job.info.id, episode).await {
@@ -2199,7 +2228,7 @@ impl Orchestrator {
         }
         // com o Prowlarr: busca direta, rápida e com o nome em português
         if let Some(p) = &self.prowlarr {
-            let mut list = candidates(self.prowlarr_episode(p, &series, episode_id, s, e, false).await?);
+            let mut list = candidates(self.prowlarr_episode(p, &series, episode_id, s, e, false).await?.0);
             original_or_portuguese(&mut list, original_language(&series));
             return Ok(Target { title, arr_id: episode_id, series_id: Some(series_id), episode: Some((s, e)), next, library: None, candidates: list });
         }
@@ -2231,7 +2260,7 @@ impl Orchestrator {
     /// Sousou no Frieren 2nd Season - 05") e o absoluto, se for outro; e as
     /// faixas de verdade de cada versão (Anime Tosho) decidem dublagem e
     /// legenda em português.
-    async fn prowlarr_episode(&self, p: &crate::services::Prowlarr, series: &Value, episode_id: i64, s: i64, e: i64, always_dht: bool) -> Result<Vec<Value>> {
+    async fn prowlarr_episode(&self, p: &crate::services::Prowlarr, series: &Value, episode_id: i64, s: i64, e: i64, always_dht: bool) -> Result<(Vec<Value>, Coverage)> {
         use crate::avail::query;
         let sonarr = self.sonarr.as_ref().context("Sonarr não configurado")?;
         let name = series_name(series["title"].as_str().unwrap_or_default());
@@ -2312,11 +2341,19 @@ impl Orchestrator {
             }
         }
         let judged = started.elapsed();
-        let tracks = if anime { self.tracks_of(mine.iter().map(|(r, _)| r), always_dht).await.tracks } else { HashMap::new() };
-        info!("{name} S{s:02}E{e:02}: {} versões deste episódio — buscas {searched:.1?}{partial}, nomes {:.1?}, faixas {:.1?}", mine.len(), judged - searched, started.elapsed() - judged);
+        let look = if anime { self.tracks_of(mine.iter().map(|(r, _)| r), always_dht).await } else { Lookup::default() };
+        let coverage = Coverage::of(&look);
+        info!(
+            "{name} S{s:02}E{e:02}: {} versões deste episódio — buscas {searched:.1?}{partial}, nomes {:.1?}, faixas {:.1?} ({} de {})",
+            mine.len(),
+            judged - searched,
+            started.elapsed() - judged,
+            coverage.asked - coverage.pending,
+            coverage.asked
+        );
         let mut out: Vec<Value> = mine
             .iter()
-            .filter_map(|(r, parsed)| judge(r, parsed, &profile, &wanted, crate::tosho::info_hash(r).and_then(|h| tracks.get(&h))))
+            .filter_map(|(r, parsed)| judge(r, parsed, &profile, &wanted, crate::tosho::info_hash(r).and_then(|h| look.tracks.get(&h))))
             .collect();
         // último caso: nenhuma versão aprovada nas fontes (ou as aprovadas não
         // acharam fontes: `always_dht`) → o catálogo da DHT (bitmagnet), com as
@@ -2347,7 +2384,7 @@ impl Orchestrator {
                 }
             }
         }
-        Ok(out)
+        Ok((out, coverage))
     }
 
     /// O nome romaji de um anime ("Sousou no Frieren"): o do TMDB, ou o

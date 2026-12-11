@@ -10,8 +10,10 @@
 //!   PT-BR entra nele (vídeo, áudio original e legendas ficam).
 //! - Tenta também versões que dizem ter zero fontes: sem ninguém esperando dá
 //!   para esperar, e os sites brasileiros informam 0 em quase tudo.
-//! - Sem dublagem nas fontes, tenta de novo em 2 dias. Uma dublagem que não
-//!   serviu (parada, cortes diferentes) fica marcada por 30 dias.
+//! - Sem dublagem nas fontes, tenta de novo em 2 dias; com faixas de versões
+//!   ainda sem resposta (Anime Tosho lento), é "não sei": de novo em 1 h, e a
+//!   consulta termina em segundo plano. Uma dublagem que não serviu (parada,
+//!   cortes diferentes) fica marcada por 30 dias.
 //! - Um título por vez; fora os pedidos na hora, só com o site ocioso (quem
 //!   assiste não divide a internet) e com pausa entre as buscas, que os
 //!   indexadores castigam rajadas.
@@ -40,6 +42,8 @@ const MAX_SEARCHES: usize = 30;
 /// dublagens tentadas por título numa passada
 const MAX_TRIES: usize = 3;
 const RETRY_NOTHING: i64 = 2 * 86400;
+/// faixas pendentes: o cache enche em segundo plano, pergunta logo
+const RETRY_PENDING: i64 = 3600;
 const RETRY_FAILED: i64 = 3 * 86400;
 const FORGET_FAILED: i64 = 30 * 86400;
 
@@ -380,8 +384,8 @@ impl Orchestrator {
         let mut entry = self.entry(&k).await;
         let t = now();
         entry.failed.retain(|_, at| t - *at < FORGET_FAILED);
-        let list = match self.dub_sources(item.kind(), item.arr_id).await {
-            Ok(l) => l,
+        let dubs = match self.dub_sources(item.kind(), item.arr_id).await {
+            Ok(d) => d,
             Err(e) => {
                 warn!("{}: busca de dublagem: {e:#}", item.title);
                 entry.next = t + 6 * 3600;
@@ -389,11 +393,10 @@ impl Orchestrator {
                 return self.set_entry(&k, Some(entry)).await;
             }
         };
-        let fresh: Vec<_> = list.into_iter().filter(|c| !entry.failed.contains_key(&c.guid)).collect();
+        let fresh: Vec<_> = dubs.list.into_iter().filter(|c| !entry.failed.contains_key(&c.guid)).collect();
         if fresh.is_empty() {
-            info!("{}: nenhuma dublagem nas fontes", item.title);
-            entry.next = t + RETRY_NOTHING;
-            entry.note = "nenhuma dublagem nas fontes".into();
+            nothing_found(&mut entry, t, dubs.coverage);
+            info!("{}: {}", item.title, entry.note);
             return self.set_entry(&k, Some(entry)).await;
         }
         let host = self.cfg.host_path(&item.path);
@@ -444,6 +447,18 @@ impl Orchestrator {
     }
 }
 
+/// Nenhuma dublagem nova: com todas as faixas conferidas, "nenhuma" (2
+/// dias); com faixas pendentes, "não sei" (1 h).
+fn nothing_found(entry: &mut Entry, t: i64, coverage: crate::stream::Coverage) {
+    if coverage.pending > 0 {
+        entry.next = t + RETRY_PENDING;
+        entry.note = coverage.note();
+        return;
+    }
+    entry.next = t + RETRY_NOTHING;
+    entry.note = "nenhuma dublagem nas fontes".into();
+}
+
 pub async fn run(orch: Arc<Orchestrator>) {
     if orch.streamer().is_err() {
         return;
@@ -480,5 +495,18 @@ mod tests {
         // o webhook manda a lista
         assert!(has_portuguese(&json!({ "languages": [{ "name": "English" }], "mediaInfo": { "audioLanguages": ["eng", "por"] } })));
         assert!(!has_portuguese(&json!({ "languages": [{ "name": "English" }], "mediaInfo": { "audioLanguages": ["eng"] } })));
+    }
+
+    #[test]
+    fn pending_tracks_are_not_nothing() {
+        use crate::stream::Coverage;
+        let mut e = Entry::default();
+        nothing_found(&mut e, 1000, Coverage { asked: 65, pending: 51 });
+        assert_eq!((e.next, e.note.as_str()), (1000 + 3600, "faixas pendentes: 14 de 65 consultadas"));
+        nothing_found(&mut e, 1000, Coverage { asked: 65, pending: 0 });
+        assert_eq!((e.next, e.note.as_str()), (1000 + RETRY_NOTHING, "nenhuma dublagem nas fontes"));
+        // filme ou série que não é anime: sem consulta de faixas, como antes
+        nothing_found(&mut e, 1000, Coverage::default());
+        assert_eq!(e.note, "nenhuma dublagem nas fontes");
     }
 }

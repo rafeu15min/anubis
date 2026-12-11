@@ -339,6 +339,8 @@ pub(crate) struct Coverage {
     pub(crate) pending: usize,
     /// versões cujo `parse` falhou (podiam ser a dublagem)
     pub(crate) unparsed: usize,
+    /// alguma busca na DHT (bitmagnet) falhou: lista vazia não é "nada"
+    pub(crate) dht_failed: bool,
 }
 
 impl Coverage {
@@ -348,15 +350,16 @@ impl Coverage {
 
     /// Faltou conferir algo: sem dublagem achada, é "não sei".
     pub(crate) fn unsure(&self) -> bool {
-        self.pending > 0 || self.unparsed > 0
+        self.pending > 0 || self.unparsed > 0 || self.dht_failed
     }
 
-    /// "faixas pendentes: X de Y consultadas" (X: as que responderam) e/ou
-    /// "N versões sem parse do Sonarr/Radarr".
+    /// "faixas pendentes: X de Y consultadas" (X: as que responderam),
+    /// "N versões sem parse do Sonarr/Radarr" e/ou "DHT sem resposta".
     pub(crate) fn note(&self) -> String {
         let parts = [
             (self.pending > 0).then(|| format!("faixas pendentes: {} de {} consultadas", self.asked - self.pending, self.asked)),
             (self.unparsed > 0).then(|| format!("{} versões sem parse do Sonarr/Radarr", self.unparsed)),
+            self.dht_failed.then(|| "DHT (bitmagnet) sem resposta".to_owned()),
         ];
         parts.into_iter().flatten().collect::<Vec<_>>().join("; ")
     }
@@ -725,11 +728,23 @@ async fn parse_one(sonarr: crate::services::Arr, r: Value) -> (Value, Result<Val
     (r, parsed)
 }
 
-/// As versões da DHT com o `parse` de cada uma; `unparsed`: as sem resposta.
+/// As versões da DHT com o `parse` de cada uma; `unparsed`: as sem resposta;
+/// `failed`: alguma busca na DHT falhou (resultado parcial).
 #[derive(Default)]
 struct Dht {
     parsed: Vec<(Value, Value)>,
     unparsed: usize,
+    failed: bool,
+}
+
+/// Junta as respostas da DHT; uma com erro vai para o log e deixa o
+/// resultado parcial ("não sei"), sem derrubar as outras.
+fn merge_dht(results: Vec<Result<Vec<Value>>>) -> (Vec<Value>, bool) {
+    let failed = results.iter().any(Result::is_err);
+    for e in results.iter().filter_map(|r| r.as_ref().err()) {
+        warn!("bitmagnet: {e:#} (a DHT fica \"não sei\")");
+    }
+    (results.into_iter().flatten().flatten().collect(), failed)
 }
 
 /// Um resultado do Prowlarr, julgado como o Sonarr julgaria: é desta série e
@@ -2209,7 +2224,7 @@ impl Orchestrator {
         let queries: Vec<String> = [Some(with_year(&name)), pt.as_deref().map(with_year)].into_iter().flatten().collect();
         let dht = self.dht_parsed(radarr, &queries, &mut seen, str::to_owned).await;
         list.extend(dht.parsed.iter().filter_map(|(r, parsed)| judge_movie(r, parsed, &profile, movie, &names)));
-        Ok((list, Coverage { unparsed: dht.unparsed, ..Coverage::default() }))
+        Ok((list, Coverage { unparsed: dht.unparsed, dht_failed: dht.failed, ..Coverage::default() }))
     }
 
     /// As versões que o "assistir" consideraria, na ordem dele, sem baixar
@@ -2389,6 +2404,7 @@ impl Orchestrator {
             let dht_queries: Vec<String> = [Some(q_ep), Some(q_season), pt.as_deref().map(|pt| query(pt, None)), abs.map(|a| format!("{} {a}", query(&name, None))), Some(query(&name, None))].into_iter().flatten().collect();
             let dht = self.dht_parsed(sonarr, &dht_queries, &mut seen, scene_title).await;
             coverage.unparsed += dht.unparsed;
+            coverage.dht_failed = dht.failed;
             out.extend(dht.parsed.iter().filter_map(|(r, parsed)| judge(r, parsed, &profile, &wanted, None)));
         }
         Ok((out, coverage))
@@ -2426,18 +2442,16 @@ impl Orchestrator {
 
     /// As versões da DHT (bitmagnet) para `queries`, sem as já vistas, com o
     /// `parse` do Sonarr/Radarr de cada uma (`title_of`: o nome que vai ao
-    /// parse); as que o parse não respondeu contam à parte ("não sei").
+    /// parse); as que o parse não respondeu contam à parte ("não sei"), e uma
+    /// busca que falhou deixa o resultado parcial.
     async fn dht_parsed(&self, arr: &crate::services::Arr, queries: &[String], seen: &mut HashSet<String>, title_of: fn(&str) -> String) -> Dht {
-        let mut found: Vec<Value> = vec![];
+        let mut results = vec![];
         for q in queries {
-            let res = self.bitmagnet_search(q).await;
-            if let Err(e) = &res {
-                warn!("bitmagnet: {e:#}");
-            }
-            found.extend(res.unwrap_or_default());
+            results.push(self.bitmagnet_search(q).await.with_context(|| format!("busca \"{q}\"")));
         }
+        let (mut found, failed) = merge_dht(results);
         found.retain(|r| seen.insert(r["guid"].as_str().unwrap_or_default().to_lowercase()));
-        let mut dht = Dht::default();
+        let mut dht = Dht { failed, ..Dht::default() };
         for r in found {
             match arr.parse(&title_of(r["title"].as_str().unwrap_or_default())).await {
                 Ok(parsed) => dht.parsed.push((r, parsed)),
@@ -2983,6 +2997,17 @@ mod tests {
         let c = Coverage { unparsed, ..Coverage::default() };
         assert!(c.unsure());
         assert!(!Coverage::default().unsure());
+    }
+
+    #[test]
+    fn bitmagnet_error_marks_partial() {
+        // uma busca falhou, a outra trouxe versões: elas seguem, mas parcial
+        let (found, failed) = merge_dht(vec![Err(anyhow::anyhow!("sem resposta")), Ok(vec![json!({ "guid": "a" })])]);
+        assert_eq!((found.len(), failed), (1, true));
+        assert!(Coverage { dht_failed: failed, ..Coverage::default() }.unsure());
+        // tudo respondeu, vazio: "nada" de verdade
+        let (found, failed) = merge_dht(vec![Ok(vec![]), Ok(vec![])]);
+        assert_eq!((found.len(), failed), (0, false));
     }
 
     /// Os 47 nomes reais do Lazarus (S01E06/E13, 11/12/2026), com seeders, o

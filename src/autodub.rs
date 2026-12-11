@@ -516,7 +516,15 @@ mod tests {
         let mut e = Entry::default();
         nothing_found(&mut e, 1000, Coverage { unparsed: 3, ..Coverage::default() });
         assert_eq!((e.next, e.note.as_str()), (1000 + RETRY_PENDING, "3 versões sem parse do Sonarr/Radarr"));
-        nothing_found(&mut e, 1000, Coverage { asked: 10, pending: 2, unparsed: 1 });
+        nothing_found(&mut e, 1000, Coverage { asked: 10, pending: 2, unparsed: 1, ..Coverage::default() });
         assert_eq!(e.note, "faixas pendentes: 8 de 10 consultadas; 1 versões sem parse do Sonarr/Radarr");
+    }
+
+    #[test]
+    fn dht_error_is_unknown_not_nothing() {
+        use crate::stream::Coverage;
+        let mut e = Entry::default();
+        nothing_found(&mut e, 1000, Coverage { dht_failed: true, ..Coverage::default() });
+        assert_eq!((e.next, e.note.as_str()), (1000 + RETRY_PENDING, "DHT (bitmagnet) sem resposta"));
     }
 }

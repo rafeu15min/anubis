@@ -478,7 +478,7 @@ impl Orchestrator {
             if st.state == State::Available {
                 st.jellyfin_url = self.cached_jellyfin_url(kind, id, &item).await;
                 if kind == Kind::Movie {
-                    st.portuguese = Some(crate::autodub::has_portuguese(&item["movieFile"]));
+                    st.portuguese = Some(self.library_portuguese(&item["movieFile"]));
                 }
             }
             st.note = self.dub_note(kind, &item).await;
@@ -519,7 +519,7 @@ impl Orchestrator {
         if st.state == State::Available
             && let Some(file) = ep["episodeFileId"].as_i64().filter(|f| *f > 0)
         {
-            st.portuguese = sonarr.episode_file(file).await.ok().map(|f| crate::autodub::has_portuguese(&f));
+            st.portuguese = sonarr.episode_file(file).await.ok().map(|f| self.library_portuguese(&f));
         }
         Ok(st)
     }
@@ -618,7 +618,7 @@ impl Orchestrator {
             Ok(user) => self.jellyfin_episodes(&series, &user).await.unwrap_or_default(),
             Err(_) => Default::default(),
         };
-        // português de cada arquivo (nome ou faixas lidas pelo mediainfo)
+        // português de cada arquivo (nome, faixas do mediainfo ou do ffprobe da dublagem automática)
         let portuguese: std::collections::HashMap<i64, bool> = sonarr
             .get_json(&format!("episodefile?seriesId={series_id}"))
             .await
@@ -626,7 +626,7 @@ impl Orchestrator {
             .and_then(|v| v.as_array().cloned())
             .unwrap_or_default()
             .iter()
-            .map(|f| (f["id"].as_i64().unwrap_or(0), crate::autodub::has_portuguese(f)))
+            .map(|f| (f["id"].as_i64().unwrap_or(0), self.library_portuguese(f)))
             .collect();
         // na fila: quanto já baixou (um pacote conta para todos os episódios dele)
         let mut queue: std::collections::HashMap<i64, f64> = Default::default();

@@ -3,7 +3,9 @@
 //!
 //! - De 6 em 6 h (ou na hora, por POST /autodub/…) lista no Radarr/Sonarr os
 //!   arquivos sem português (nem no nome nem nas faixas que o mediainfo leu),
-//!   fora os títulos de idioma original português e os especiais.
+//!   fora os títulos de idioma original português e os especiais. Antes de
+//!   buscar, o ffprobe confere o arquivo (uma sonda por título, guardada em
+//!   memória por data e tamanho): achou faixa PT, conta como dublado.
 //! - Para cada um, a busca de dublagem (`dub_sources`) e o "juntar dublagem"
 //!   com o arquivo da biblioteca como vídeo (`start_dub`): só a dublagem é
 //!   baixada, a sincronia é conferida contra o arquivo da biblioteca e a faixa
@@ -18,7 +20,7 @@
 //!   assiste não divide a internet) e com pausa entre as buscas, que os
 //!   indexadores castigam rajadas.
 
-use crate::mux::{LibraryVideo, Step, Target, pick_tracks};
+use crate::mux::{LibraryVideo, Step, Target, is_portuguese, pick_tracks};
 use crate::orchestrator::Orchestrator;
 use crate::search::Kind;
 use crate::services::Method;
@@ -26,6 +28,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, Notify};
@@ -87,6 +90,34 @@ pub struct AutoDub {
     /// pedidos na hora (passam na frente e não esperam o site ficar ocioso)
     urgent: Mutex<Vec<String>>,
     wake: Notify,
+    /// o que o ffprobe achou nos arquivos que o Radarr/Sonarr dizem sem português
+    probed: ProbeCache,
+}
+
+/// (data de modificação, tamanho): mudou, a sonda vale de novo.
+type Stamp = (std::time::SystemTime, u64);
+
+fn stamp(file: &Path) -> Option<Stamp> {
+    let m = std::fs::metadata(file).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+/// Sondas do ffprobe por arquivo, só em memória: arquivo trocado (data ou
+/// tamanho) não vale; falha da sonda não entra (é "não sei").
+#[derive(Default)]
+struct ProbeCache(std::sync::Mutex<HashMap<PathBuf, (Stamp, bool)>>);
+
+impl ProbeCache {
+    fn get(&self, file: &Path) -> Option<bool> {
+        let now = stamp(file)?;
+        let map = self.0.lock().ok()?;
+        map.get(file).filter(|(s, _)| *s == now).map(|(_, pt)| *pt)
+    }
+    fn put(&self, file: &Path, at: Stamp, portuguese: bool) {
+        if let Ok(mut map) = self.0.lock() {
+            map.insert(file.to_owned(), (at, portuguese));
+        }
+    }
 }
 
 /// Um arquivo da biblioteca sem português.
@@ -135,13 +166,41 @@ fn portuguese_original(item: &Value) -> bool {
 }
 
 impl Orchestrator {
+    /// Português no arquivo da biblioteca: o que o Radarr/Sonarr dizem ou,
+    /// quando não, o que o ffprobe já achou na passada da dublagem (só o
+    /// cache: aqui não sonda).
+    pub(crate) fn library_portuguese(&self, file: &Value) -> bool {
+        has_portuguese(file) || file["path"].as_str().is_some_and(|p| self.autodub.probed.get(&self.cfg.host_path(p)) == Some(true))
+    }
+
+    /// Confirma com o ffprobe um arquivo que o Radarr/Sonarr dizem sem
+    /// português. `None` = não sei (sonda falhou ou arquivo ausente).
+    async fn probe_portuguese(&self, item: &Item) -> Option<bool> {
+        let host = self.cfg.host_path(&item.path);
+        if let Some(pt) = self.autodub.probed.get(&host) {
+            return Some(pt);
+        }
+        let at = stamp(&host)?;
+        match self.probe_file(&host).await {
+            Ok(p) => {
+                let pt = p.tracks.iter().any(is_portuguese);
+                self.autodub.probed.put(&host, at, pt);
+                Some(pt)
+            }
+            Err(e) => {
+                warn!("{}: ffprobe não respondeu ({e:#}); segue como sem português", item.title);
+                None
+            }
+        }
+    }
+
     /// Filmes e episódios da biblioteca sem português.
     async fn without_portuguese(&self) -> Result<Vec<Item>> {
         let mut out = vec![];
         if let Some(radarr) = &self.radarr {
             for m in radarr.get_json("movie").await?.as_array().into_iter().flatten() {
                 let f = &m["movieFile"];
-                if m["hasFile"].as_bool() != Some(true) || has_portuguese(f) || portuguese_original(m) {
+                if m["hasFile"].as_bool() != Some(true) || self.library_portuguese(f) || portuguese_original(m) {
                     continue;
                 }
                 out.push(Item {
@@ -165,7 +224,7 @@ impl Orchestrator {
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter(|f| !has_portuguese(f))
+                    .filter(|f| !self.library_portuguese(f))
                     .map(|f| (f["id"].as_i64().unwrap_or(0), f.clone()))
                     .collect();
                 if files.is_empty() {
@@ -229,7 +288,7 @@ impl Orchestrator {
         } else {
             (Kind::Episode, ev["episodes"].as_array().into_iter().flatten().filter_map(|e| e["id"].as_i64()).collect(), &ev["episodeFile"])
         };
-        if file.is_null() || has_portuguese(file) {
+        if file.is_null() || self.library_portuguese(file) {
             return;
         }
         for id in ids {
@@ -361,6 +420,13 @@ impl Orchestrator {
                 tokio::time::sleep(PAUSE).await;
             }
             searches += 1;
+            // uma sonda por título, com a pausa acima: o Radarr/Sonarr podem não
+            // ter lido a faixa PT que o arquivo tem
+            if self.probe_portuguese(&item).await == Some(true) {
+                info!("{}: o ffprobe achou áudio em português (o Radarr/Sonarr não) — conta como dublado", item.title);
+                self.set_entry(&k, None).await;
+                continue;
+            }
             self.dub_one(&item).await;
         }
         Ok(())
@@ -596,5 +662,24 @@ mod tests {
         assert_eq!(serde_json::to_value(Reason::NoSeeders).unwrap(), json!("no_seeders"));
         let old: Entry = serde_json::from_value(json!({ "next": 5, "note": "nenhuma dublagem nas fontes" })).unwrap();
         assert_eq!(old.reason, None);
+    }
+
+    #[test]
+    fn probe_cache_follows_the_file() {
+        let dir = std::env::temp_dir().join(format!("anubis-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ep.mkv");
+        std::fs::write(&file, b"abc").unwrap();
+        let cache = ProbeCache::default();
+        assert_eq!(cache.get(&file), None);
+        cache.put(&file, stamp(&file).unwrap(), true);
+        assert_eq!(cache.get(&file), Some(true));
+        // arquivo trocado (outro tamanho): a sonda antiga não vale
+        std::fs::write(&file, b"abcdef").unwrap();
+        assert_eq!(cache.get(&file), None);
+        // arquivo que sumiu: não sei
+        cache.put(&file, stamp(&file).unwrap(), false);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(cache.get(&file), None);
     }
 }

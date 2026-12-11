@@ -209,7 +209,10 @@ lugar do antigo, com o idioma marcado como PT-BR, e o torrent que semeava o
 antigo sai do qBittorrent se não semeia mais nada da biblioteca. Sem dublagem
 nas fontes, tenta de novo em 2 dias; uma dublagem que não serviu fica de fora
 por 30 dias (`state_dir/dublagem.json`). `POST /autodub/{kind}/{id}` pede na
-hora (filme, episódio ou a série inteira). O ffmpeg roda numa cópia
+hora (filme, episódio ou a série inteira). Antes de buscar, o ffprobe confere o arquivo
+(uma sonda por título, na passada, guardada em memória por data e tamanho do
+arquivo): faixa de áudio PT que o mediainfo do Radarr/Sonarr não leu conta como
+dublado, também na página; sonda que falha é "não sei" e a busca segue. O ffmpeg roda numa cópia
 descartável da imagem do Jellyfin (`docker run`) com o `/data` montado como o
 Radarr o vê.
 

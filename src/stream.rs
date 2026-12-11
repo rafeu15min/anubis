@@ -21,7 +21,7 @@ use crate::dubsync::DubSync;
 use crate::orchestrator::Orchestrator;
 use crate::search::Kind;
 use crate::services::TorrentSource;
-use crate::tosho::Tracks;
+use crate::tosho::{Lookup, Tracks};
 use anyhow::{Context, Result, bail};
 use librqbit::api::TorrentIdOrHash;
 use librqbit::{
@@ -469,6 +469,19 @@ fn title_tokens(title: &str) -> impl Iterator<Item = String> + '_ {
 fn subs_hint(title: &str) -> bool {
     const HINTS: [&str; 6] = ["multi", "multi-subs", "multi-sub", "pt-br", "legendado", "legenda"];
     title_tokens(title).any(|t| HINTS.contains(&t.as_str()))
+}
+
+/// O nome indica vários áudios ("MULTi", "Multi-Audio", "[MultiAudio]"):
+/// onde a dublagem que o nome não diz costuma estar ("Multi-Subs" não conta).
+pub(crate) fn multi_audio(title: &str) -> bool {
+    const HINTS: [&str; 3] = ["multi", "multi-audio", "multiaudio"];
+    title_tokens(title).any(|t| HINTS.contains(&t.as_str()))
+}
+
+/// Ordem de consulta das faixas: vários áudios no nome primeiro, depois as
+/// mais semeadas (estável: o empate fica na ordem que veio).
+pub(crate) fn by_probability(list: &mut [&Value]) {
+    list.sort_by_key(|r| (!multi_audio(r["title"].as_str().unwrap_or_default()), std::cmp::Reverse(r["seeders"].as_i64().unwrap_or(0))));
 }
 
 /// WEB-DL de serviço de streaming (AMZN, NF, DSNP…): costuma trazer legendas
@@ -2299,7 +2312,7 @@ impl Orchestrator {
             }
         }
         let judged = started.elapsed();
-        let tracks = if anime { self.tracks_of(mine.iter().map(|(r, _)| r), always_dht).await } else { HashMap::new() };
+        let tracks = if anime { self.tracks_of(mine.iter().map(|(r, _)| r), always_dht).await.tracks } else { HashMap::new() };
         info!("{name} S{s:02}E{e:02}: {} versões deste episódio — buscas {searched:.1?}{partial}, nomes {:.1?}, faixas {:.1?}", mine.len(), judged - searched, started.elapsed() - judged);
         let mut out: Vec<Value> = mine
             .iter()
@@ -2355,13 +2368,14 @@ impl Orchestrator {
             .map(str::to_owned)
     }
 
-    /// As faixas (Anime Tosho) das versões mais semeadas, até 6 s. Na busca de
-    /// dublagem (`deep`) vão mais versões e mais tempo: os pacotes MULTi com
-    /// dublagem têm poucas fontes e ficavam fora das 24 mais semeadas.
-    pub(crate) async fn tracks_of<'a>(&self, releases: impl Iterator<Item = &'a Value>, deep: bool) -> HashMap<String, Tracks> {
+    /// As faixas (Anime Tosho) das versões mais prováveis (`by_probability`),
+    /// até 6 s. Na busca de dublagem (`deep`) vão mais versões e mais tempo:
+    /// os pacotes MULTi com dublagem têm poucas fontes e ficavam fora das 24
+    /// mais semeadas. As sem resposta a tempo ficam em `pending` ("não sei").
+    pub(crate) async fn tracks_of<'a>(&self, releases: impl Iterator<Item = &'a Value>, deep: bool) -> Lookup {
         let (max, limit) = if deep { (150, Duration::from_secs(30)) } else { (24, Duration::from_secs(6)) };
         let mut list: Vec<&Value> = releases.collect();
-        list.sort_by_key(|r| std::cmp::Reverse(r["seeders"].as_i64().unwrap_or(0)));
+        by_probability(&mut list);
         let hashes: Vec<String> = list.iter().filter_map(|r| crate::tosho::info_hash(r)).take(max).collect();
         self.tosho.tracks(&hashes, limit).await
     }
@@ -2871,6 +2885,101 @@ fn progress_update(t: f64, duration: f64) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Os 47 nomes reais do Lazarus (S01E06/E13, 11/12/2026), com seeders, o
+    /// idioma que o Sonarr leu do nome e as faixas do Anime Tosho (quando tem).
+    #[allow(clippy::type_complexity)]
+    fn lazarus() -> Vec<(&'static str, i64, Vec<&'static str>, Option<Vec<String>>)> {
+        vec![
+            ("Lazarus.S01.1080p.BluRay.Dual-Audio.Opus.2.0.x265-YURASUKA", 132, vec!["Unknown"], Some(vec!["English".into(), "Japanese".into()])),
+            ("[EMBER] Lazarus (2025) (Season 1) [1080p] [Dual Audio WEBRip HEVC DDP] (Batch)", 90, vec!["Unknown"], None),
+            ("[CRUCiBLE] Lazarus Season 1 (S01) REPACK (BD Remux 1080p FLAC H.264) [Dual Audio] | ラザロ", 47, vec!["Unknown"], None),
+            ("[DKB] Lazarus - S01E13 [1080p][END][HEVC x265 10bit][Dual-Audio][Multi-Subs][weekly]", 41, vec!["Unknown"], None),
+            ("[ToonsHub] Lazarus S01E13 1080p MAX WEB-DL DDP2.0 H.265 10bit (English Audio, Multi-Subs)", 36, vec!["English"], None),
+            ("Lazarus S01E13 The World Is Yours 1080p AMZN WEB-DL DDP2.0 H 264-VARYG (Multi-Subs)", 34, vec!["Unknown"], Some(vec!["English".into()])),
+            ("Lazarus S01E13 The World Is Yours 1080p AMZN WEB-DL MULTi DDP2.0 H 264-VARYG (Multi-Audio, Multi-Subs)", 27, vec!["Unknown"], Some(vec!["English".into(), "Czech".into(), "Spanish (Latin America)".into(), "French (FR)".into(), "Hungarian".into(), "Polish".into(), "Portuguese (BR)".into()])),
+            ("Lazarus S01E06 DUBBED 1080p WEB H264-SuccessfulCrab", 22, vec!["Unknown"], None),
+            ("Lazarus S01E13 The World Is Yours 1080p DSNP WEB-DL DUAL DDP2.0 H 264-VARYG (Dual-Audio, Multi-Subs)", 19, vec!["Unknown"], None),
+            ("Lazarus S01E13 DUBBED 1080p WEB h264-ETHEL", 16, vec!["Unknown"], None),
+            ("Lazarus S01E13v2 MULTi 1080p WEB H.264 E-AC-3 -Tsundere-Raws (AMZN) (VF, FRENCH, VOSTFR, Multi-Subs, Multi-Audio)", 15, vec!["French"], None),
+            ("[ToonsHub] Lazarus S01 1080p MAX WEB-DL DUAL DDP2.0 H.265 10bit (Dual-Audio, Multi-Subs) [BATCH]", 13, vec!["Unknown"], Some(vec!["Japanese".into(), "English".into()])),
+            ("Lazarus S01 1080p DSNP WEB-DL DUAL DDP2.0 H 264-VARYG (Dual-Audio, Multi-Subs)", 13, vec!["Unknown"], Some(vec!["Japanese".into(), "English".into()])),
+            ("[CRUCiBLE] Lazarus Season 1 (S01) (BD Remux 1080p FLAC H.264) [Dual Audio] | ラザロ", 13, vec!["Unknown"], None),
+            ("[Cryon] Lazarus - S01 - 1080p BluRay AV1 Opus 2.0 Dual Audio", 12, vec!["Unknown"], None),
+            ("Lazarus S01 1080p AMZN WEB-DL MULTi DDP2.0 H 264-VARYG (Multi-Audio, Multi-Subs)", 12, vec!["Unknown"], None),
+            ("Lazarus S01E13 The World Is Yours 1080p MAX WEB-DL DDP2.0 H 264-VARYG (Multi-Subs)", 9, vec!["Unknown"], Some(vec!["English".into()])),
+            ("Lazarus S01E13 DUBBED XviD-AFG", 7, vec!["Unknown"], None),
+            ("Harlan.Cobens.Lazarus.2025.S01.1080p.ITA-ENG.MULTI.WEBRip.x265.AAC-V3SP4EV3R", 7, vec!["Italian", "English"], None),
+            ("[ToonsHub] Lazarus S01E13 1080p MAX WEB-DL DDP2.0 H.264 (Multi-Audio, Multi-Subs)", 6, vec!["Unknown"], Some(vec!["English".into(), "French".into(), "Spanish".into(), "Portuguese".into(), "Hungarian".into(), "Czech".into(), "Polish".into()])),
+            ("Lazarus.S01E13.DUBBED.720p.HEVC.x265-MeGusta", 5, vec!["Unknown"], None),
+            ("Lazarus S01E13 The World Is Yours REPACK 1080p DSNP WEB-DL DUAL DDP2 0 H 26", 5, vec!["Unknown"], None),
+            ("[MA0MA0] Lazarus - S01 E01~E13 [MAPPA][Commie WEBRip][1920x1080 AV1 OPUS][DualAudio EngSub] [BATCH]", 5, vec!["Unknown"], None),
+            ("[ToonsHub] Lazarus S01E13 1080p UNEXT WEB-DL AAC2.0 H.264 (Multi-Subs)", 5, vec!["Unknown"], None),
+            ("Lazarus.S01.MULTi.1080p.WEB-DL.H265-T3KASHi", 5, vec!["Unknown"], None),
+            ("Lazarus S01E06 DUBBED 1080p HEVC x265-MeGusta", 5, vec!["Unknown"], None),
+            ("Lazarus S01E13 DUBBED 1080p HEVC x265-MeGusta", 4, vec!["Unknown"], None),
+            ("Lazarus S01E13v2 MULTi 1080p WEB H.265 E-AC-3 -Tsundere-Raws (AMZN) (VF, FRENCH, VOSTFR, Multi-Subs, Multi-Audio)", 4, vec!["French"], Some(vec!["French".into(), "English".into(), "Japanese".into()])),
+            ("Lazarus S01E13 MULTi 1080p WEB x265 E-AC-3 -Tsundere-Raws (MAX) (VF, FRENCH, VOSTFR, Multi-Subs)", 4, vec!["French"], None),
+            ("Lazarus S01E13 MULTi 1080p WEB H.265 E-AC-3 -Tsundere-Raws (AMZN) (VF, FRENCH, VOSTFR, Multi-Subs)", 3, vec!["French"], None),
+            ("Lazarus S01E13 MULTi 1080p WEB H.264 E-AC-3 -Tsundere-Raws (AMZN) (VF, FRENCH, VOSTFR, Multi-Subs)", 1, vec!["French"], None),
+            ("[ToonsHub] Lazarus S01E13 1080p MAX WEB-DL DDP2.0 H.264 (English Audio, Multi-Subs)", 1, vec!["English"], None),
+            ("Lazarus.S01E13.DUBBED.1080p.WEB.h264-ETHEL", 1, vec!["Unknown"], None),
+            ("Lazarus.S01E13.DUBBED.1080p.HEVC.x265-MeGusta", 1, vec!["Unknown"], None),
+            ("Lazarus S01E13 DUBBED 720p HEVC x265-MeGusta", 1, vec!["Unknown"], None),
+            ("Lazarus S01E13 DUBBED 480p x264-mSD", 1, vec!["Unknown"], None),
+            ("Lazarus.S01E13.DUBBED.1080p.AV1.10bit-MeGusta", 1, vec!["Unknown"], None),
+            ("[MA0MA0] Lazarus - S01 E01~E13 [MAPPA][DSNP WEBRip][1920x1080 AV1 OPUS][MultiSub] [BATCH]", 1, vec!["Unknown"], None),
+            ("Lazarus S01E06 DUBBED XviD-AFG", 1, vec!["Unknown"], None),
+            ("[MA0MA0] Lazarus - S01E06 [MAPPA][DSNP WEBRip][1920x1080 AV1 OPUS][MultiAudio MultiSub][2E72FB08].mkv", 1, vec!["Unknown"], Some(vec!["Japanese".into(), "English".into(), "Spanish (Latin America)".into(), "Spanish".into(), "Portuguese (BR)".into(), "French".into(), "Czech".into(), "Hungarian".into(), "Polish".into()])),
+            ("Lazarus S01E13v2 MULTi 1080p WEB x265 E-AC-3 -Tsundere-Raws (MAX) (VF, FRENCH, VOSTFR, Multi-Subs, Multi-Audio)", 0, vec!["French"], None),
+            ("Lazarus S01E13v2 MULTi 1080p WEB x264 E-AC-3 -Tsundere-Raws (MAX) (VF, FRENCH, VOSTFR, Multi-Subs, Multi-Audio)", 0, vec!["French"], None),
+            ("[Gecko] Lazarus - S01E13 (2025) [VIDIO.WEB-DL 1080P AVC, AAC DUBBED, MULTi][6A60B060]", 0, vec!["Unknown"], None),
+            ("Lazarus S01E13 MULTi 1080p WEB x264 E-AC-3 -Tsundere-Raws (MAX) (VF, FRENCH, VOSTFR, Multi-Subs)", 0, vec!["French"], None),
+            ("[WEB-Rip AV1] [Opus] Lazarus S01 AMZN [1080p] [Multi-Audio] [Multi-Subs]", 0, vec!["Unknown"], Some(vec!["Japanese".into(), "English".into(), "Czech".into(), "Spanish (Latin America)".into(), "Spanish (ES)".into(), "French (FR)".into(), "Hungarian".into(), "Polish".into(), "Portuguese (BR)".into()])),
+            ("Lazarus S01E06 DUBBED 480p x264-mSD", 0, vec!["Unknown"], None),
+            ("Lazarus S01E06 DUBBED 720p HEVC x265-MeGusta", 0, vec!["Unknown"], None),
+        ]
+    }
+
+    /// As dublagens que a busca acha, com ou sem as faixas.
+    fn lazarus_dubs(with_tracks: bool) -> Vec<String> {
+        let raw = lazarus().into_iter().map(|(t, s, langs, audio)| {
+            let info = json!({ "languages": langs.iter().map(|l| json!({ "name": l })).collect::<Vec<_>>(), "quality": { "quality": { "name": "WEBDL-1080p" } } });
+            let tracks = audio.filter(|_| with_tracks).map(|audio| Tracks { audio, subs: vec![] });
+            rate(&json!({ "guid": t, "title": t, "size": 1000, "seeders": s }), t, &info, &json!({}), false, &json!({}), Some("Japanese"), tracks.as_ref())
+        });
+        let mut list: Vec<Candidate> = all_candidates(raw.collect()).into_iter().filter(|c| c.portuguese() && !crate::dubrank::bad_audio(&c.quality, &c.title)).collect();
+        crate::dubrank::sort_dubs(&mut list);
+        list.into_iter().map(|c| c.title).collect()
+    }
+
+    #[test]
+    fn lazarus_dubs_come_only_from_the_tracks() {
+        // pelo nome nenhuma é dublada (o Sonarr lê "Unknown" nos MULTi)
+        assert!(lazarus_dubs(false).is_empty());
+        let found = lazarus_dubs(true);
+        assert_eq!(found.len(), 4, "{found:#?}");
+        for k in ["VARYG (Multi-Audio", "[ToonsHub] Lazarus S01E13 1080p MAX WEB-DL DDP2.0 H.264 (Multi-Audio", "[MA0MA0] Lazarus - S01E06", "[WEB-Rip AV1] [Opus]"] {
+            assert!(found.iter().any(|t| t.contains(k)), "{k}");
+        }
+    }
+
+    #[test]
+    fn tracks_are_asked_multi_audio_first_then_seeders() {
+        let raw: Vec<Value> = lazarus().into_iter().map(|(t, s, _, _)| json!({ "title": t, "seeders": s })).collect();
+        let mut list: Vec<&Value> = raw.iter().collect();
+        by_probability(&mut list);
+        let order: Vec<&str> = list.iter().map(|r| r["title"].as_str().unwrap()).collect();
+        let multi = order.iter().take_while(|t| multi_audio(t)).count();
+        // as 4 dubladas indicam vários áudios e entram antes das ~36 que não indicam
+        assert!(order[multi..].iter().all(|t| !multi_audio(t)));
+        for k in ["VARYG (Multi-Audio", "[ToonsHub] Lazarus S01E13 1080p MAX WEB-DL DDP2.0 H.264 (Multi-Audio", "[MA0MA0] Lazarus - S01E06", "[WEB-Rip AV1] [Opus]"] {
+            assert!(order[..multi].iter().any(|t| t.contains(k)), "{k}");
+        }
+        // dentro de cada grupo, as mais semeadas primeiro
+        assert!(order[0].contains("VARYG (Multi-Audio") && order[..multi].len() < 20);
+        assert!(!multi_audio("[ToonsHub] Lazarus S01E13 (English Audio, Multi-Subs)") && multi_audio("[x] Lazarus [MultiAudio MultiSub]"));
+    }
 
     #[test]
     fn prowlarr_results_are_judged_like_sonarr() {

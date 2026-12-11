@@ -104,7 +104,7 @@ impl Orchestrator {
             versions_cache: Mutex::new(HashMap::new()),
             indexers: crate::indexers::Cache::default(),
             dht: crate::bitmagnet::Dht::default(),
-            tosho: crate::tosho::Tosho::new()?,
+            tosho: crate::tosho::Tosho::new(Some(cfg.state_dir()))?,
             availability: crate::avail::Checker::load(cfg.stream.as_ref().map_or_else(|| std::path::PathBuf::from("/var/lib/anubis"), |s| s.state_dir.clone())),
             episode_avail: crate::episode_avail::Cache::default(),
             cfg,

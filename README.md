@@ -96,15 +96,20 @@ O nome da versão não diz ao certo o que ela tem: "MULTi" ou "Multi-Audio"
 pode vir sem português (japonês, inglês, hindi, tâmil…), e "Dual Audio" pode
 trazer legenda em português sem dizer. O Anime Tosho publica o MediaInfo dos
 torrents de anime (Nyaa, nekoBT, AniDex); o Anubis consulta pelo hash
-(`feed.animetosho.net/json?show=torrent&btih=`) as 24 versões mais semeadas
-de cada busca, por até 6 s, e as faixas de verdade decidem: áudio em
+(`feed.animetosho.net/json?show=torrent&btih=`) as 24 versões mais prováveis
+de cada busca (as que dizem ter vários áudios — "MULTi", "Multi-Audio" —
+primeiro, depois as mais semeadas), 3 de cada vez, por até 6 s (na busca de
+dublagem, 150 versões por até 30 s), e as faixas de verdade decidem: áudio em
 português conta como dublado (passa até na dublagem obrigatória e vem
 primeiro), legenda em português soma o formato "Legenda PT-BR", e sem ela o
 formato sai mesmo que o nome diga "Multi-Subs"; sem áudio no idioma original,
 o formato do original também sai. Nos cartões (originais em japonês ou
 chinês), uma dublagem em português achada assim marca o título como dublado.
 Torrent que o Tosho não tem continua julgado pelo nome. As respostas ficam em
-memória (sem faixas: pergunta de novo em 6 h).
+`state_dir/faixas.json` (sobrevivem a um reinício): faixas achadas por 30
+dias, "não tem" por 6 h; erro e 429 nunca (429 espera o `Retry-After`, ou 2,
+4, 8 s, e tenta de novo). O que estoura o prazo segue em segundo plano e
+enche o cache; o log conta hashes, acertos do cache, consultas, 429 e tempo.
 
 A regex do formato "Anubis · Legenda PT-BR" também reconhece "Multiple
 Subtitle" e "[POR-BR]" (a lista de legendas dos grupos de anime) e é

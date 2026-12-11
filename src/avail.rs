@@ -432,22 +432,29 @@ impl Orchestrator {
         }
         // anime: a dublagem em português que o nome não diz ("Multi-Audio",
         // "Dual Audio"), pelas faixas de verdade das versões de fora
+        let mut tracks_pending = false;
         if anime {
             let foreign = matched.iter().copied().filter(|r| !is_br(r));
-            if self.tracks_of(foreign, false).await.tracks.values().any(|t| t.portuguese_audio()) {
+            let look = self.tracks_of(foreign, false).await;
+            if look.tracks.values().any(|t| t.portuguese_audio()) {
                 return Avail::Dubbed;
             }
+            tracks_pending = !look.pending.is_empty();
         }
         let unsure = failed || self.indexers_down().await.iter().any(|n| !skipped(n));
-        verdict(original_found, unsure)
+        verdict(original_found, unsure, tracks_pending)
     }
 }
 
 /// Sem dublagem achada: legendado se há o original; senão, "sem fonte" só
 /// quando todas as buscas responderam por inteiro — parcial, falha ou
-/// indexador fora é "não sei" (guardado 1 h, não 1 dia).
-fn verdict(original_found: bool, unsure: bool) -> Avail {
-    if original_found {
+/// indexador fora é "não sei" (guardado 1 h, não 1 dia). Faixas pendentes
+/// (Anime Tosho sem resposta a tempo) podem esconder a dublagem: "não sei"
+/// também, nunca "só legendado" nem "sem fonte".
+fn verdict(original_found: bool, unsure: bool, tracks_pending: bool) -> Avail {
+    if tracks_pending {
+        Avail::Unknown
+    } else if original_found {
         Avail::Subbed
     } else if unsure {
         Avail::Unknown
@@ -501,10 +508,29 @@ mod tests {
     #[test]
     fn partial_search_never_becomes_nothing() {
         // parcial (Comando de fora) sem resultado: "não sei", nunca "sem fonte"
-        assert_eq!(verdict(false, true), Avail::Unknown);
-        assert_eq!(verdict(false, false), Avail::Nothing);
-        assert_eq!(verdict(true, true), Avail::Subbed);
+        assert_eq!(verdict(false, true, false), Avail::Unknown);
+        assert_eq!(verdict(false, false, false), Avail::Nothing);
+        assert_eq!(verdict(true, true, false), Avail::Subbed);
         assert!(Avail::Unknown.ttl() < Avail::Nothing.ttl());
+    }
+
+    #[tokio::test]
+    async fn pending_tracks_never_stay_subbed_or_nothing_past_an_hour() {
+        // faixas pendentes: "não sei", com ou sem o original achado
+        for (original, unsure) in [(true, false), (false, false), (true, true), (false, true)] {
+            assert_eq!(verdict(original, unsure, true), Avail::Unknown);
+        }
+        assert_eq!(Avail::Unknown.ttl(), Duration::hours(1));
+        // o que já se sabia fica à mostra, mas vale só 1 h (checa de novo)
+        let dir = std::env::temp_dir().join(format!("anubis-avail-pend-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = Checker::load(dir.clone());
+        let w = want(3);
+        c.record(&w, Avail::Subbed).await;
+        c.record(&w, verdict(true, false, true)).await;
+        let until = c.map.lock().await[&key(Kind::Movie, 3)].until;
+        assert!(until <= Utc::now() + Duration::hours(1));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

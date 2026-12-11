@@ -623,11 +623,39 @@ fn is_query_limit(body: &str) -> bool {
 pub struct Tmdb {
     key: String,
     http: Client,
+    /// nomes para as buscas (PT, inglês, romaji) por caminho, com a hora
+    names: std::sync::Mutex<HashMap<String, (Instant, Value)>>,
 }
+
+/// validade dos nomes guardados (mudam raramente; erro nunca fica guardado)
+const NAMES_TTL: Duration = Duration::from_secs(6 * 3600);
 
 impl Tmdb {
     pub fn new(key: &str) -> Result<Self> {
-        Ok(Self { key: key.trim().into(), http: http()? })
+        Ok(Self { key: key.trim().into(), http: http()?, names: Default::default() })
+    }
+
+    /// Para os nomes das buscas: a resposta de `path` fica em memória por
+    /// `NAMES_TTL`; erro vai para o log (a busca segue sem esse nome) e
+    /// não fica guardado.
+    pub async fn names(&self, path: &str) -> Option<Value> {
+        self.memo(path, self.get(path)).await
+    }
+
+    async fn memo(&self, path: &str, fetch: impl Future<Output = Result<Value>>) -> Option<Value> {
+        if let Some(v) = self.fresh(path) {
+            return Some(v);
+        }
+        let v = fetch.await.inspect_err(|e| tracing::warn!("{e:#} (a busca segue sem esse nome)")).ok()?;
+        let mut names = self.names.lock().unwrap();
+        names.retain(|_, (at, _)| at.elapsed() < NAMES_TTL);
+        names.insert(path.to_owned(), (Instant::now(), v.clone()));
+        Some(v)
+    }
+
+    fn fresh(&self, path: &str) -> Option<Value> {
+        let names = self.names.lock().unwrap();
+        names.get(path).filter(|(at, _)| at.elapsed() < NAMES_TTL).map(|(_, v)| v.clone())
     }
 
     pub async fn get(&self, path: &str) -> Result<Value> {
@@ -1070,6 +1098,24 @@ mod tests {
             }
         });
         (base, peak)
+    }
+
+    #[tokio::test]
+    async fn tmdb_names_cache_hit_miss_and_error() {
+        let t = Tmdb::new("chave").unwrap();
+        let path = "tv/1?language=pt-BR";
+        // erro: nada guardado, a próxima consulta vai de novo
+        assert_eq!(t.memo(path, async { Err(anyhow::anyhow!("TMDB {path}: HTTP 500")) }).await, None);
+        assert!(t.fresh(path).is_none());
+        // falta: consulta e guarda
+        assert_eq!(t.memo(path, async { Ok(json!({ "name": "Frieren" })) }).await, Some(json!({ "name": "Frieren" })));
+        // acerto: a consulta nem roda
+        let hit = t.memo(path, async { panic!("não devia consultar") }).await;
+        assert_eq!(hit, Some(json!({ "name": "Frieren" })));
+        // vencido: consulta de novo
+        let old = Instant::now().checked_sub(NAMES_TTL + Duration::from_secs(1)).unwrap();
+        t.names.lock().unwrap().insert(path.to_owned(), (old, json!({ "name": "velho" })));
+        assert_eq!(t.memo(path, async { Ok(json!({ "name": "novo" })) }).await, Some(json!({ "name": "novo" })));
     }
 
     #[test]

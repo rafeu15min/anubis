@@ -340,7 +340,7 @@ impl Orchestrator {
             && let Some(t) = &self.tmdb
         {
             let path = if w.kind == Kind::Movie { format!("movie/{}?language=en-US", w.tmdb) } else { format!("tv/{}?language=en-US", w.tmdb) };
-            if let Ok(v) = t.get(&path).await
+            if let Some(v) = t.names(&path).await
                 && let Some(en) = v["title"].as_str().or(v["name"].as_str())
             {
                 names.push(en.to_owned());
@@ -354,7 +354,7 @@ impl Orchestrator {
             && let Some(t) = &self.tmdb
         {
             let path = if w.kind == Kind::Movie { format!("movie/{}/alternative_titles", w.tmdb) } else { format!("tv/{}/alternative_titles", w.tmdb) };
-            romaji = t.get(&path).await.ok().and_then(|v| romaji_in(&v));
+            romaji = t.names(&path).await.and_then(|v| romaji_in(&v));
             names.extend(romaji.clone());
         }
         let mut seen = HashSet::new();

@@ -89,7 +89,7 @@ impl Orchestrator {
         }
         let name = series_name(series["title"].as_str().unwrap_or_default());
         let pt = match (&self.tmdb, series["tmdbId"].as_i64().filter(|id| *id > 0)) {
-            (Some(t), Some(id)) => t.get(&format!("tv/{id}?language=pt-BR")).await.ok().and_then(|v| v["name"].as_str().map(series_name)),
+            (Some(t), Some(id)) => t.names(&format!("tv/{id}?language=pt-BR")).await.and_then(|v| v["name"].as_str().map(series_name)),
             _ => None,
         }
         .filter(|pt| norm(pt) != norm(&name));

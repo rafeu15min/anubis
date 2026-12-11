@@ -2213,7 +2213,7 @@ impl Orchestrator {
         let name = movie["title"].as_str().unwrap_or_default().to_owned();
         let year = movie["year"].as_i64().filter(|y| *y > 0);
         let pt = match (&self.tmdb, movie["tmdbId"].as_i64().filter(|id| *id > 0)) {
-            (Some(t), Some(id)) => t.get(&format!("movie/{id}?language=pt-BR")).await.ok().and_then(|v| v["title"].as_str().map(str::to_owned)),
+            (Some(t), Some(id)) => t.names(&format!("movie/{id}?language=pt-BR")).await.and_then(|v| v["title"].as_str().map(str::to_owned)),
             _ => None,
         }
         .filter(|pt| norm(pt) != norm(&name));
@@ -2311,7 +2311,7 @@ impl Orchestrator {
         let sonarr = self.sonarr.as_ref().context("Sonarr não configurado")?;
         let name = series_name(series["title"].as_str().unwrap_or_default());
         let pt = match (&self.tmdb, series["tmdbId"].as_i64().filter(|id| *id > 0)) {
-            (Some(t), Some(id)) => t.get(&format!("tv/{id}?language=pt-BR")).await.ok().and_then(|v| v["name"].as_str().map(series_name)),
+            (Some(t), Some(id)) => t.names(&format!("tv/{id}?language=pt-BR")).await.and_then(|v| v["name"].as_str().map(series_name)),
             _ => None,
         }
         .filter(|pt| norm(pt) != norm(&name));
@@ -2414,7 +2414,7 @@ impl Orchestrator {
     /// primeiro nome alternativo do Sonarr que vale para todas as temporadas.
     pub(crate) async fn romaji(&self, series: &Value) -> Option<String> {
         if let (Some(t), Some(id)) = (&self.tmdb, series["tmdbId"].as_i64().filter(|id| *id > 0))
-            && let Ok(v) = t.get(&format!("tv/{id}/alternative_titles")).await
+            && let Some(v) = t.names(&format!("tv/{id}/alternative_titles")).await
             && let Some(r) = crate::avail::romaji_in(&v)
         {
             return Some(r);

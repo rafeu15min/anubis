@@ -47,11 +47,35 @@ const RETRY_PENDING: i64 = 3600;
 const RETRY_FAILED: i64 = 3 * 86400;
 const FORGET_FAILED: i64 = 30 * 86400;
 
+/// Por que a dublagem ainda não entrou — código estável para a página
+/// (a `note` traz o detalhe em texto).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Reason {
+    /// faixas do Anime Tosho ainda sem resposta
+    PendingTracks,
+    /// versões sem resposta do parse do Sonarr/Radarr
+    ParseFailed,
+    /// a DHT (bitmagnet) não respondeu
+    DhtDown,
+    /// tudo conferido, nenhuma dublagem
+    NoSource,
+    /// a dublagem achada não bateu com o vídeo (sincronia, faixas, import)
+    SyncFailed,
+    /// a dublagem achada ficou parada: ninguém compartilhando
+    NoSeeders,
+    /// busca com erro, arquivo ausente, pouco espaço
+    Other,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Entry {
     /// não tentar antes disto (segundos desde 1970)
     next: i64,
     note: String,
+    /// sem ele (estado gravado antes do campo existir), a página usa só a `note`
+    #[serde(default)]
+    reason: Option<Reason>,
     /// dublagens que não serviram: guid → quando
     #[serde(default)]
     failed: HashMap<String, i64>,
@@ -265,7 +289,7 @@ impl Orchestrator {
         let state = self.autodub.state.lock().await.clone().unwrap_or_default();
         let mut out = serde_json::Map::new();
         for (k, e) in state {
-            out.insert(k, serde_json::json!({ "next": e.next, "note": e.note, "failed": e.failed.len() }));
+            out.insert(k, serde_json::json!({ "next": e.next, "note": e.note, "reason": e.reason, "failed": e.failed.len() }));
         }
         // as chaves antes: `mux_status` também trava a lista
         let jobs: Vec<(Kind, i64)> = self.muxes.lock().await.keys().copied().collect();
@@ -390,6 +414,7 @@ impl Orchestrator {
                 warn!("{}: busca de dublagem: {e:#}", item.title);
                 entry.next = t + 6 * 3600;
                 entry.note = format!("a busca falhou: {e:#}");
+                entry.reason = Some(Reason::Other);
                 return self.set_entry(&k, Some(entry)).await;
             }
         };
@@ -406,9 +431,10 @@ impl Orchestrator {
             warn!("{}: o arquivo da biblioteca não está no disco ({})", item.title, host.display());
             entry.next = now() + 6 * 3600;
             entry.note = "arquivo da biblioteca ausente no disco".into();
+            entry.reason = Some(Reason::Other);
             return self.set_entry(&k, Some(entry)).await;
         }
-        let mut last = String::new();
+        let (mut last, mut reason) = (String::new(), Reason::Other);
         for c in fresh.iter().take(MAX_TRIES) {
             // espaço para a dublagem e para o arquivo juntado (do tamanho do da biblioteca)
             let need = c.size + std::fs::metadata(&host).map(|m| m.len()).unwrap_or(0) + (5 << 30);
@@ -416,14 +442,14 @@ impl Orchestrator {
             if let Some(d) = dir
                 && crate::disk::usage(&d).is_ok_and(|u| u.avail < need)
             {
-                last = "pouco espaço em disco".into();
+                (last, reason) = ("pouco espaço em disco".into(), Reason::Other);
                 break;
             }
             let library = LibraryVideo { file: host.clone(), file_id: item.file_id, inode: crate::disk::file_id(&host).map(|f| f.inode) };
             let job = match self.start_dub(item.target, item.title.clone(), library, c).await {
                 Ok(j) => j,
                 Err(e) => {
-                    last = format!("{}: {e:#}", c.title);
+                    (last, reason) = (format!("{}: {e:#}", c.title), Reason::Other);
                     warn!("{}: dublagem {last}", item.title);
                     entry.failed.insert(c.guid.clone(), now());
                     continue;
@@ -436,13 +462,15 @@ impl Orchestrator {
                 info!("{}: dublagem embutida ({})", item.title, c.title);
                 return self.set_entry(&k, None).await;
             }
-            last = format!("{}: {}", c.title, job.error().unwrap_or_default());
+            let error = job.error().unwrap_or_default();
+            (last, reason) = (format!("{}: {error}", c.title), failed_reason(&error));
             entry.failed.insert(c.guid.clone(), now());
             // a tentativa que falhou não deixa downloads para trás
             let _ = self.cancel_mux(item.target.key().0, item.target.key().1).await;
         }
         entry.next = now() + RETRY_FAILED;
         entry.note = format!("nenhuma dublagem serviu; a última: {last}");
+        entry.reason = Some(reason);
         self.set_entry(&k, Some(entry)).await;
     }
 }
@@ -453,10 +481,29 @@ fn nothing_found(entry: &mut Entry, t: i64, coverage: crate::stream::Coverage) {
     if coverage.unsure() {
         entry.next = t + RETRY_PENDING;
         entry.note = coverage.note();
+        entry.reason = Some(unsure_reason(&coverage));
         return;
     }
     entry.next = t + RETRY_NOTHING;
     entry.note = "nenhuma dublagem nas fontes".into();
+    entry.reason = Some(Reason::NoSource);
+}
+
+/// O "não sei" mais forte primeiro, na ordem da `note`.
+fn unsure_reason(c: &crate::stream::Coverage) -> Reason {
+    if c.pending > 0 {
+        Reason::PendingTracks
+    } else if c.unparsed > 0 {
+        Reason::ParseFailed
+    } else {
+        Reason::DhtDown
+    }
+}
+
+/// Dublagem baixada que não entrou: parada (`mux::wait_or_stall`) ou não
+/// serviu (sincronia, faixas, import).
+fn failed_reason(error: &str) -> Reason {
+    if error.contains("ninguém compartilhando") { Reason::NoSeeders } else { Reason::SyncFailed }
 }
 
 pub async fn run(orch: Arc<Orchestrator>) {
@@ -526,5 +573,28 @@ mod tests {
         let mut e = Entry::default();
         nothing_found(&mut e, 1000, Coverage { dht_failed: true, ..Coverage::default() });
         assert_eq!((e.next, e.note.as_str()), (1000 + RETRY_PENDING, "DHT (bitmagnet) sem resposta"));
+    }
+
+    #[test]
+    fn reason_codes_for_the_page() {
+        use crate::stream::Coverage;
+        let mut e = Entry::default();
+        let cases = [
+            (Coverage { asked: 65, pending: 51, unparsed: 2, dht_failed: true }, Reason::PendingTracks),
+            (Coverage { unparsed: 2, dht_failed: true, ..Coverage::default() }, Reason::ParseFailed),
+            (Coverage { dht_failed: true, ..Coverage::default() }, Reason::DhtDown),
+            (Coverage::default(), Reason::NoSource),
+        ];
+        for (c, want) in cases {
+            nothing_found(&mut e, 1000, c);
+            assert_eq!(e.reason, Some(want));
+        }
+        assert_eq!(failed_reason("o download ficou 20 min parado: ninguém compartilhando"), Reason::NoSeeders);
+        assert_eq!(failed_reason("sincronia: sem som em comum"), Reason::SyncFailed);
+        // o código sai em snake_case; estado antigo sem o campo ainda lê
+        assert_eq!(serde_json::to_value(Reason::PendingTracks).unwrap(), json!("pending_tracks"));
+        assert_eq!(serde_json::to_value(Reason::NoSeeders).unwrap(), json!("no_seeders"));
+        let old: Entry = serde_json::from_value(json!({ "next": 5, "note": "nenhuma dublagem nas fontes" })).unwrap();
+        assert_eq!(old.reason, None);
     }
 }

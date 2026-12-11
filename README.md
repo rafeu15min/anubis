@@ -347,7 +347,7 @@ pé com o PC desligado com `ignore-carrier` no NetworkManager do FeuVault
 | `GET /watch/{kind}/{id}/info` | andamento do download e trechos já no disco |
 | `GET /watch/{kind}/{id}/lighter` | versões mais leves (o download não acompanha o vídeo) |
 | `GET /where/{kind}/{id}` | onde assistir no Brasil (filme: tmdbId; série: tvdbId) |
-| `GET /autodub` | dublagem automática: o que sabe de cada título e o que está embutindo |
+| `GET /autodub` | dublagem automática: o que sabe de cada título (`next`, `note`, `failed` e `reason`: `pending_tracks`, `parse_failed`, `dht_down`, `no_source`, `sync_failed`, `no_seeders` ou `other`) e o que está embutindo (`job`) |
 | `POST /autodub/{kind}/{id}` | dublagem na hora: `movie` (tmdb), `episode` (id no Sonarr) ou `series` (tvdb) |
 | `GET /preferencias` | página de preferências |
 | `GET /history` · `POST`/`DELETE /history/netflix` e `/history/crunchyroll` · `PUT /history/anilist` | histórico de outros serviços (Netflix, Crunchyroll, AniList); o envio responde 202 e a busca no TMDB segue em segundo plano, com o andamento em `GET /history` |

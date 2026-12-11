@@ -1436,6 +1436,51 @@ mod tests {
         assert!(!got.contains("antes do vídeo"));
     }
 
+    // Com o ffmpeg do PC: a dublagem PT é a 3ª faixa da origem (0:a:2) e o
+    // vídeo tem uma só; o cache tem de sair da 1ª faixa do arquivo juntado
+    // (`0:a:0`, já emendada nos 2 trechos), não de `0:a:{pt.n}` (Lazarus
+    // E06: "Stream map '' matches no streams"). Binário --ignored caches_joined_dub_with_local_ffmpeg
+    #[test]
+    #[ignore]
+    fn caches_joined_dub_with_local_ffmpeg() {
+        let dir = std::env::temp_dir().join("anubis-teste-cache");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        let base = ["-nostdin", "-y", "-loglevel", "error"].map(String::from);
+        let lavfi = |f: u32| ["-f".into(), "lavfi".into(), "-i".into(), format!("sine=frequency={f}:duration=30")];
+        let video = [vec!["-f".into(), "lavfi".into(), "-i".into(), "testsrc=duration=30:size=160x120:rate=25".into()], lavfi(440).to_vec()].concat();
+        let tail = ["-c:v", "mpeg4", "-c:a", "aac", "-metadata:s:a:0", "language=jpn"].map(String::from);
+        run("ffmpeg", &[base.to_vec(), video, tail.to_vec(), vec![p("video.mkv")]].concat());
+        let dub = [lavfi(300), lavfi(440), lavfi(660)].concat();
+        let langs = ["-map", "0", "-map", "1", "-map", "2", "-c:a", "aac", "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=jpn", "-metadata:s:a:2", "language=por"].map(String::from);
+        run("ffmpeg", &[base.to_vec(), dub, langs.to_vec(), vec![p("dub.mkv")]].concat());
+
+        let (v, d) = (probe_local(&p("video.mkv")), probe_local(&p("dub.mkv")));
+        let (pt, _, _) = pick_tracks(&v.tracks, &d.tracks).unwrap();
+        assert_eq!(pt, 2);
+        // E06: +3,03 s no começo e +3,61 s depois do corte (aqui em 9,8 s)
+        let seg = |s, o| Segment { start_video_s: s, offset_s: o };
+        let sync = SyncReport { offset: 3.03, speed: 1.0, points: vec![], segments: vec![seg(0.0, 3.03), seg(9.8, 3.61)] };
+        let files = JoinFiles { video: p("video.mkv"), dub: p("dub.mkv"), sub: None, out: p("out.mkv"), mp4: false };
+        run("ffmpeg", &join_args(&files, &d.tracks[pt], &sync, v.subs.len()));
+
+        // a montagem antiga: o índice da origem no arquivo juntado (2 faixas)
+        let old = std::process::Command::new("ffmpeg").args(["-nostdin", "-y", "-loglevel", "error", "-i", &p("out.mkv"), "-map", "0:a:2", "-c", "copy", &p("old.m4a")]).output().unwrap();
+        eprintln!("antiga: {}", String::from_utf8_lossy(&old.stderr).lines().next().unwrap_or_default());
+        assert!(!old.status.success());
+
+        run("ffmpeg", &crate::dubcache::cache_args(&p("out.mkv"), &p("cache.m4a")));
+        let c = probe_local(&p("cache.m4a"));
+        assert_eq!((c.tracks.len(), c.tracks[0].lang.as_str()), (1, "por"));
+        // a mesma faixa final do arquivo juntado, pacote por pacote; os 2
+        // trechos emendados: 9,8 s (3,03-12,83) + 16,59 s (13,41-30) = 26,39 s
+        let md5 = |f: &str| run("ffmpeg", &["-nostdin", "-loglevel", "error", "-i", f, "-map", "0:a:0", "-c", "copy", "-f", "hash", "-hash", "md5", "-"].map(String::from));
+        assert_eq!(md5(&p("cache.m4a")), md5(&p("out.mkv")));
+        assert!((c.duration - 26.39).abs() < 0.05, "{}", c.duration);
+        eprintln!("cache: {:?}, {:.2} s", c.tracks[0], c.duration);
+    }
+
 
     // ------------------------------------------------ detector de saltos
 

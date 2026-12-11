@@ -84,9 +84,9 @@ impl Orchestrator {
         Some((entry, path))
     }
 
-    /// Guarda a faixa `track` de `file` (um "Juntar dublagem" recém-feito)
-    /// se a qualidade for igual ou melhor que a já guardada; senão, ignora —
-    /// nunca troca uma dublagem boa por uma pior só porque o vídeo mudou.
+    /// Guarda a dublagem de `file` (um "Juntar dublagem" recém-feito; `track`,
+    /// a faixa PT da origem, só dá a qualidade) se a qualidade for igual ou
+    /// melhor que a já guardada; senão, ignora — nunca troca uma dublagem boa por uma pior só porque o vídeo mudou.
     pub(crate) async fn cache_dub(&self, key: &str, file: &Path, track: &Track, source_title: &str) {
         let quality = AudioQuality::of(track.channels);
         self.load_dubcache().await;
@@ -99,7 +99,7 @@ impl Orchestrator {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if let Err(e) = self.extract_audio_track(file, track.n, &path).await {
+        if let Err(e) = self.extract_audio_track(file, &path).await {
             warn!("cache de dublagem ({source_title}): {e:#}");
             return;
         }
@@ -113,25 +113,31 @@ impl Orchestrator {
 
     /// Só copia a faixa de áudio pro cache — ela já é AAC (o `join`
     /// recodificou), então não precisa recodificar de novo.
-    async fn extract_audio_track(&self, file: &Path, track_n: usize, out: &Path) -> Result<()> {
+    async fn extract_audio_track(&self, file: &Path, out: &Path) -> Result<()> {
         let ffmpeg = self.streamer()?.transcode.ffmpeg.clone();
-        let args: Vec<String> = vec![
-            "-nostdin".into(),
-            "-y".into(),
-            "-loglevel".into(),
-            "error".into(),
-            "-i".into(),
-            self.tool_path(file)?,
-            "-map".into(),
-            format!("0:a:{track_n}"),
-            "-c".into(),
-            "copy".into(),
-            self.tool_path(out)?,
-        ];
+        let args = cache_args(&self.tool_path(file)?, &self.tool_path(out)?);
         let res = self.media_tool(&ffmpeg, None).await?.args(&args).kill_on_drop(true).output().await?;
         if !res.status.success() {
             bail!("ffmpeg (extrair faixa pro cache): {}", String::from_utf8_lossy(&res.stderr).trim());
         }
         Ok(())
+    }
+}
+
+/// A linha do ffmpeg que copia a dublagem do arquivo juntado pro cache. No
+/// arquivo do `join` ela é sempre a 1ª faixa de áudio (`0:a:0`, já
+/// sincronizada e, com vários trechos, já emendada) — o `Track.n` da origem
+/// não vale aqui: apontava para outra faixa ou para nenhuma.
+pub(crate) fn cache_args(input: &str, out: &str) -> Vec<String> {
+    ["-nostdin", "-y", "-loglevel", "error", "-i", input, "-map", "0:a:0", "-c", "copy", out].map(String::from).to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caches_the_first_audio_of_the_joined_file() {
+        assert_eq!(cache_args("in.mkv", "out.m4a").join(" "), "-nostdin -y -loglevel error -i in.mkv -map 0:a:0 -c copy out.m4a");
     }
 }

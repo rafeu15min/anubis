@@ -20,6 +20,9 @@
 //!    lado fraco sai das âncoras e o trecho herda o vizinho (lacuna).
 //! 3. Com o intervalo do tamanho de uma janela, o quadro do salto sai da
 //!    concordância quadro a quadro com um atraso antes e o outro depois.
+//!    Se o vão entre os segundos que confirmam cada atraso é todo calado
+//!    na PT da dublagem (e sem ataque no vídeo), o quadro exato não importa:
+//!    corta no meio do vão.
 //! 4. Corte no ponto mais quieto da faixa PT da dublagem a ±1 s dele; sem
 //!    ponto quieto, recusa (cortaria fala).
 //! 5. Conferência em laço fechado: mede pontos novos (os mais ativos); um
@@ -119,12 +122,13 @@ pub(crate) struct Probe {
 }
 
 /// Do segundo `at` do vídeo em diante, o atraso passa de `from` para `to`
-/// (afinados ao quadro).
+/// (afinados ao quadro). `cut`: corte já escolhido (meio de um vão calado).
 #[derive(Debug, Clone, Copy)]
 struct Jump {
     at: f64,
     from: f64,
     to: f64,
+    cut: Option<f64>,
 }
 
 /// Sinais no tempo do vídeo: ataques do vídeo e da dublagem (já na
@@ -229,13 +233,14 @@ fn window_z(s: &Signals, start: usize, shift: isize) -> f32 {
     (sum(shift) - mean) / sd
 }
 
-/// Incerteza (s) do salto no quadro `at`: do fim do último segundo antes
-/// dele que confirma `from` ao começo do primeiro depois (passado o vídeo
-/// sem par) que confirma `to`. Só falas em volta: nada confirma.
-fn uncertainty(s: &Signals, at: usize, gap: usize, from: isize, to: isize) -> f64 {
-    let before = (1..=UNCERTAIN_SCAN).find(|i| at.checked_sub(i * FPS).is_some_and(|k| window_z(s, k, from) >= MIN_WINDOW_Z));
-    let after = (0..UNCERTAIN_SCAN).find(|i| window_z(s, at + gap + i * FPS, to) >= MIN_WINDOW_Z);
-    before.zip(after).map_or(f64::INFINITY, |(b, a)| (b - 1 + a) as f64)
+/// O vão em volta do quadro `at` (quadros do vídeo): do fim do último
+/// segundo antes dele que confirma `from` ao começo do primeiro depois
+/// (passado o vídeo sem par) que confirma `to`, procurados até `scan` s.
+/// Só falas em volta: nada confirma.
+fn confirmed(s: &Signals, at: usize, gap: usize, (from, to): (isize, isize), scan: usize) -> Option<(usize, usize)> {
+    let before = (1..=scan).find(|i| at.checked_sub(i * FPS).is_some_and(|k| window_z(s, k, from) >= MIN_WINDOW_Z))?;
+    let after = (0..scan).find(|i| window_z(s, at + gap + i * FPS, to) >= MIN_WINDOW_Z)?;
+    Some((at + FPS - before * FPS, at + gap + after * FPS))
 }
 
 /// Os atrasos (≥ 3 pontos confiáveis) formam uma reta inclinada: é
@@ -512,7 +517,13 @@ impl<'a> Scan<'a> {
         let (from, to) = (refine(self.s, k0, k1, a.offset), refine(self.s, k0, k1, b.offset));
         let gap = (from - to).max(0) as usize;
         let k = changepoint(self.s, k0, k1, from, to, gap).context("trecho curto demais para achar o salto")?;
-        if uncertainty(self.s, k, gap, from, to) > MAX_UNCERTAIN {
+        // o vão entre os segundos que confirmam cada atraso, procurado no intervalo todo
+        let around = confirmed(self.s, k, gap, (from, to), ((k1 - k0) / FPS).max(UNCERTAIN_SCAN));
+        let secs = |f: usize| f as f64 / FPS as f64;
+        // vão todo calado: qualquer corte nele aplica o atraso certo; corta no meio
+        let cut = around.and_then(|(lo, hi)| self.silent(lo, hi, from, to)).map(|(lo, hi)| secs(lo + hi - gap) / 2.0);
+        let located = around.is_some_and(|(lo, hi)| secs(hi - gap - lo) <= MAX_UNCERTAIN);
+        if cut.is_none() && !located {
             bail!(
                 "o salto de {:+.2} s fica em algum ponto entre {} e {}, sem som em comum em volta para localizar (só falas; sem legenda para ancorar)",
                 b.offset - a.offset,
@@ -520,9 +531,31 @@ impl<'a> Scan<'a> {
                 clock(b.at)
             );
         }
-        let secs = |f: isize| f as f64 / FPS as f64;
-        self.jumps.push(Jump { at: secs(k as isize), from: secs(from), to: secs(to) });
+        let (from, to) = (from as f64 / FPS as f64, to as f64 / FPS as f64);
+        if let (Some(c), Some((lo, hi))) = (cut, around) {
+            tracing::info!("detector de saltos: salto de {:+.2} s num vão calado ({} a {}), corte no meio: {}", to - from, clock(secs(lo)), clock(secs(hi)), clock(c));
+        }
+        self.jumps.push(Jump { at: cut.unwrap_or(secs(k)), from, to, cut });
         Ok(())
+    }
+
+    /// O vão `lo..hi` do vídeo (quadros) é calado: o pedaço da PT da
+    /// dublagem que cai nele (de `lo + from` a `hi + to`) fica todo abaixo
+    /// do limiar de silêncio e cabe o que o corte tira (salto positivo) mais
+    /// as rampas dos dois lados; o vídeo, sem ataque forte. Um som dentro
+    /// ficaria desalinhado se o corte caísse do lado errado. O som colado às
+    /// janelas que confirmam (até 1 s, a resolução delas) é continuação
+    /// delas e fica de fora. Devolve o trecho calado, no tempo do vídeo.
+    fn silent(&self, lo: usize, hi: usize, from: isize, to: isize) -> Option<(usize, usize)> {
+        let loud = |k: isize| !usize::try_from(k).ok().and_then(|k| self.s.pt.get(k)).is_some_and(|e| *e <= self.quiet);
+        let edge = FPS as isize;
+        let (d0, d1) = (lo as isize + from, hi as isize + to);
+        let d0 = (d0..d0 + edge).find(|&k| !loud(k))?;
+        let d1 = (d1 - edge..d1).rev().find(|&k| !loud(k))? + 1;
+        let need = (to - from).max(0) + 2 * CUT_GUARD;
+        let (vlo, vhi) = (usize::try_from(d0 - from).ok()?, usize::try_from(d1 - to).ok()?.min(self.busy.len() - 1));
+        let ok = d1 - d0 >= need && (d0..d1).all(|k| !loud(k)) && self.busy.get(vhi) == self.busy.get(vlo);
+        ok.then_some((vlo, vhi))
     }
 
     /// Onde cortar o salto `j`: o ponto a ±1 s mais quieto da faixa PT da
@@ -553,7 +586,8 @@ impl<'a> Scan<'a> {
         let first = self.marks.first().context("pontos confiáveis de menos")?.offset;
         let mut list = vec![Segment { start_video_s: 0.0, offset_s: first }];
         for j in &self.jumps {
-            list.push(Segment { start_video_s: self.quiet_cut(j)?, offset_s: j.to });
+            let start = j.cut.map_or_else(|| self.quiet_cut(j), Ok)?;
+            list.push(Segment { start_video_s: start, offset_s: j.to });
         }
         Ok(list)
     }
@@ -819,6 +853,38 @@ mod tests {
     }
 
     #[test]
+    fn silence_must_fit_what_the_cut_removes() {
+        // PT: 20 % calada no começo (o limiar fica no silêncio), som no resto,
+        // e um vão calado de `len` quadros a partir do 5000 da dublagem
+        let gap = |len: usize| {
+            let mut pt = vec![9.0f32; 10_000];
+            pt[..2_000].fill(0.0);
+            pt[5_000..5_000 + len].fill(0.0);
+            pt
+        };
+        let video = vec![0.0f32; 10_000];
+        let check = |len: usize, from: isize, to: isize| {
+            let pt = gap(len);
+            let s = Signals { video: &video, dub: &pt, pt: &pt };
+            let sc = Scan::new(&s, 100.0);
+            // o vão do vídeo cujo pedaço da dublagem é exatamente o calado
+            let lo = (5_000 - from) as usize;
+            sc.silent(lo, (5_000 + len as isize - to) as usize, from, to).is_some()
+        };
+        // +0,67 s: cabe o que sai (67 quadros) mais 3 de rampa de cada lado
+        assert!(check(73, 300, 367));
+        assert!(!check(72, 300, 367));
+        // −0,67 s (entra silêncio): só as rampas
+        assert!(check(6, 367, 300));
+        assert!(!check(5, 367, 300));
+        // um quadro com som dentro: não
+        let mut pt = gap(400);
+        pt[5_200] = 9.0;
+        let s = Signals { video: &video, dub: &pt, pt: &pt };
+        assert!(Scan::new(&s, 100.0).silent(4_700, 5_033, 300, 367).is_none());
+    }
+
+    #[test]
     fn budget_grows_with_jumps_and_has_a_ceiling() {
         // dublagem sem relação com o vídeo: nada mede, o orçamento acaba
         let (video, dub) = (noisy(60_000, 1), noisy(60_000, 9));
@@ -829,7 +895,7 @@ mod tests {
         assert!(sc.used <= sc.budget(), "{} {}", sc.used, sc.budget());
         assert!(format!("{err:#}").contains("nenhuma medida confiável"), "{err:#}");
         // cada salto achado libera mais janelas, nunca acima do teto
-        sc.jumps = vec![Jump { at: 0.0, from: 0.0, to: 0.0 }; 10];
+        sc.jumps = vec![Jump { at: 0.0, from: 0.0, to: 0.0, cut: None }; 10];
         assert_eq!(sc.budget(), MAX_BUDGET);
         // gastas todas, uma janela nova não é medida
         sc.used = sc.budget();

@@ -1601,6 +1601,33 @@ mod tests {
         assert!(dub_chain(&pt, &sync).starts_with("atempo=0.500000000,asplit=2[p0][p1];[p0]atrim=start=4.000:end=104.000,"));
     }
 
+    /// Como `jumped` (+0,67 s no segundo `at`), com o vídeo calado de 416 a
+    /// 424 s e o pedaço da dublagem que cai nele (com o trecho a mais) também.
+    fn silent_gap(at: usize) -> (Energies, f64, f64) {
+        let (mut e, vdur, ddur) = jumped(at, 67, false);
+        e.video[41_600..42_400].fill(0.0);
+        e.dub[41_900..42_767].fill(0.0);
+        e.pt = e.dub.clone();
+        (e, vdur, ddur)
+    }
+
+    #[test]
+    fn a_jump_inside_silence_is_cut_in_the_middle() {
+        // o salto em qualquer ponto do vão calado: aceito, corte no meio dele
+        for at in [418, 420, 422] {
+            let (e, vdur, ddur) = silent_gap(at);
+            let r = sync_report(&e, vdur, ddur).unwrap();
+            assert_eq!(r.segments.len(), 2, "{at}: {r:?}");
+            let cut = r.segments[1].start_video_s;
+            assert!((r.segments[1].offset_s - 3.67).abs() < 0.011 && (417.0..=423.0).contains(&cut), "{at}: {r:?}");
+        }
+        // um som curto da PT dentro do vão: o lugar do corte importa, recusa
+        let (mut e, vdur, ddur) = silent_gap(420);
+        e.pt[42_100..42_120].fill(8.0);
+        let err = format!("{:#}", sync_report(&e, vdur, ddur).unwrap_err());
+        assert!(err.contains("sem som em comum"), "{err}");
+    }
+
     #[test]
     fn scan_refuses_unrelated_audio() {
         let (mut e, vdur, ddur) = jumped(420, 67, true);
@@ -1785,11 +1812,16 @@ mod tests {
     // recusava com um falso "+0,18 s entre 21:54,6 e 22:10,1" na música de
     // encerramento. Verdade (C0, xcorr da onda): +3,01 s até 11:41 e +3,68 s
     // depois (degrau num trecho calado de 11:41 a 11:44), constante até o fim.
+    // O detector acha o degrau pelo quadro (os segundos de 11:42,0-11:43,0 e
+    // 11:43,0-11:44,0 confirmam cada atraso: vão de 0 s, a regra do vão calado
+    // não entra) e corta no ponto quieto da PT, 11:42,7.
     // WAVs mono 8 kHz em ANUBIS_E13 (ou $TMPDIR/e13): lib_jpn, lib_eng,
     // dub_eng, dub_por. Binário --ignored e13_real_pair --nocapture
     #[test]
     #[ignore]
     fn e13_real_pair() {
+        // o registro do detector (qual regra aceitou cada salto) na saída do teste
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
         let (vdur, ddur) = (1436.045, 1452.48);
         let pt = Track { n: 0, lang: "por".into(), title: String::new(), channels: 1 };
         let mut failed = vec![];

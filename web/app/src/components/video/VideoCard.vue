@@ -4,7 +4,7 @@ import { computed } from 'vue';
 import { V, itemOf, seriesInfo } from '../../lib/videos.js';
 import Actions from './Actions.vue';
 import StatusLine from './StatusLine.vue';
-import DubTag from './DubTag.vue';
+import DubAlert from './DubAlert.vue';
 
 const props = defineProps({ k: String, inDialog: Boolean });
 const it = computed(() => itemOf(props.k));
@@ -16,7 +16,6 @@ const info = computed(() => (props.inDialog && it.value.kind === 'series' ? seri
 const tags = computed(() => [it.value.kind === 'movie' ? 'filme' : it.value.anime ? 'anime' : 'série', ...(it.value.genres || []).slice(0, 2)]);
 const noSource = computed(() => it.value.avail === 'nothing' && !it.value.requested && !V.tracked[props.k] && !it.value.available);
 const dub = computed(() => {
-  if (V.dub[props.k]) return 'sem dublagem';
   if (info.value && info.value.noPt > 0) return info.value.noPt === 1 ? '1 episódio sem dublagem' : `${info.value.noPt} episódios sem dublagem`;
   if (it.value.kind === 'movie' && st.value && st.value.state === 'available' && st.value.portuguese === false) return 'sem dublagem';
   return null;
@@ -35,8 +34,9 @@ const dub = computed(() => {
         <span v-else-if="it.avail === 'nothing'" class="tag">sem fonte</span>
         <span v-else-if="it.avail === 'unknown'" class="tag">{{ it.uncertain ? 'não deu para conferir agora — tento de novo em 1 h' : 'conferindo as fontes…' }}</span>
         <span v-if="it.available" class="tag">na biblioteca</span>
-        <DubTag v-if="dub" :k="k" :label="dub" />
+        <span v-if="dub" class="tag dub"><i class="i i-microphone" aria-hidden="true"></i>{{ dub }}</span>
       </div>
+      <DubAlert v-if="it.kind === 'movie' && dub" :k="k" />
       <p class="ov">{{ it.overview }}</p>
       <div class="row">
         <Actions v-if="info" :k="k" :available="info.have > 0" :avail="it.avail" :requested="!(info.have > 0) && !!(it.requested || V.tracked[k])" :st="st"

@@ -86,10 +86,15 @@ button.quiet { border-color: var(--line); color: var(--muted); }
 .tag.watching { color: var(--info); border-color: color-mix(in srgb, var(--info) 45%, transparent); }
 .tag.sub { color: var(--warn); border-color: var(--warn); }
 .tag.none { color: var(--muted); border-style: dashed; }
-/* discreto, entre os selos: sem português → procurar a dublagem agora */
-button.tag.dub { min-height: 0; padding: 1px 7px; font-size: 11px; line-height: inherit; color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); background: transparent; vertical-align: baseline; display: inline-block; }
-button.tag.dub:hover { background: color-mix(in srgb, var(--warn) 12%, transparent); }
-button.tag.dub:disabled { opacity: .8; }
+/* entre os selos: está no servidor sem português */
+.tag.dub { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
+/* aviso da dublagem automática que não achou (components/video/DubAlert.vue): um toque tenta agora */
+button.dubwarn { display: flex; gap: 8px; align-items: baseline; width: 100%; min-height: 0; margin-top: 6px; padding: 6px 10px; border-radius: 8px; text-align: left; font-size: 13px; line-height: 1.4; color: var(--text); border-color: color-mix(in srgb, var(--warn) 55%, transparent); background: color-mix(in srgb, var(--warn) 10%, transparent); }
+button.dubwarn:hover { background: color-mix(in srgb, var(--warn) 18%, transparent); }
+button.dubwarn:focus-visible { outline: 2px solid var(--warn); outline-offset: 2px; }
+button.dubwarn[aria-disabled=true] { cursor: progress; }
+button.dubwarn .i, button.dubwarn b, button.dubwarn u { color: var(--warn); }
+button.dubwarn small { display: block; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 
 .state { font-size: 13px; color: var(--info); }
 .progress { height: 6px; width: 100%; border-radius: 3px; background: var(--line); overflow: hidden; }

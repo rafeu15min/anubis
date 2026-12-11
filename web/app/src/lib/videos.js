@@ -17,7 +17,8 @@ export const V = reactive({
   liked: {},        // chave → true
   busy: {},         // chave → pedindo / apagando
   watching: {},     // chave → mensagem do "assistir" em andamento
-  dub: {},          // chave → { label, title }: "procurar dublagem" clicado
+  dub: {},          // chave → { searching } | { error }: o aviso da dublagem clicado
+  autodub: {},      // chave → { next, note, reason, failed, job }: GET /autodub
   open: null,       // chave do cartão aberto
   series: null,     // da série aberta: { k, tvdb, seasons, error, epAvail, note }
   pick: null,       // janela "nenhuma versão passa no perfil"
@@ -281,18 +282,38 @@ export async function acceptSubbed(k) {
   } catch (e) { alert(`Não deu: ${e.message}`); } finally { delete V.busy[`subbed:${k}`]; }
 }
 
-// 🎙 procurar a dublagem agora (filme, episódio ou a série toda)
+// ---- dublagem automática: por que ainda não achou (GET /autodub) e "tentar agora"
+// a lista inteira numa consulta, guardada 1 min (vários avisos na tela pedem juntos)
+let autodubAt = 0, autodubPending = null;
+export function loadAutodub(force = false) {
+  if (autodubPending) return autodubPending;
+  if (!force && Date.now() - autodubAt < 60e3) return Promise.resolve();
+  autodubPending = api('/autodub')
+    .then((d) => { V.autodub = d || {}; autodubAt = Date.now(); })
+    .catch(() => {})
+    .finally(() => { autodubPending = null; });
+  return autodubPending;
+}
+
+// o aviso pede de novo: mostra "procurando…" e confere a cada 20 s (até 10 min)
+// até a passada anotar outro resultado, começar a juntar ou a dublagem entrar
 export async function dubNow(k) {
   const [kind, id] = k.split(':');
-  V.dub[k] = { label: 'procurando…', title: '' };
+  const before = V.autodub[k]?.next;
+  V.dub[k] = { searching: true };
   try {
-    const d = await api(`/autodub/${kind}/${id}`, { method: 'POST' });
-    V.dub[k] = d.queued.length
-      ? { label: 'procurando dublagem', title: 'Quando a dublagem entrar, o português passa a tocar primeiro' }
-      : { label: 'nada sem português', title: 'Nada sem português aqui' };
+    await api(`/autodub/${kind}/${id}`, { method: 'POST' });
   } catch (e) {
-    V.dub[k] = { label: 'não deu', title: e.message };
+    V.dub[k] = { error: e.message };
+    return;
   }
+  for (let i = 0; i < 30 && V.dub[k]?.searching; i++) {
+    await sleep(20e3);
+    await loadAutodub(true);
+    const a = V.autodub[k];
+    if (!a || a.job || a.next !== before) delete V.dub[k];
+  }
+  delete V.dub[k];
 }
 
 // apagar da biblioteca (filme, série ou episódio): mostra o que sai e pede

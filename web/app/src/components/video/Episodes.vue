@@ -5,7 +5,7 @@
 import { ref, watch } from 'vue';
 import { V, aired } from '../../lib/videos.js';
 import Actions from './Actions.vue';
-import DubTag from './DubTag.vue';
+import DubAlert from './DubAlert.vue';
 
 const AVAIL = { subbed: ['sub', 'só legendado'], nothing: ['none', 'sem fonte'] };
 // temporadas abertas (a primeira, de início); continuam abertas ao recarregar
@@ -42,7 +42,7 @@ const slice = (p) => `i-s${Math.min(8, Math.max(1, Math.round(p / 12.5)))}`;
             {{ e.title || 'Episódio ' + e.number }}
             <span class="tags">
               <span v-if="e.has_file" class="tag">na biblioteca</span>
-              <DubTag v-if="e.has_file && e.portuguese === false" :k="`episode:${e.id}`" />
+              <span v-if="e.has_file && e.portuguese === false" class="tag dub"><i class="i i-microphone" aria-hidden="true"></i>sem dublagem</span>
               <template v-if="e.watch">
                 <span v-if="e.watch.percent" class="tag watching" :title="e.watch.source ? `Visto na ${e.watch.source}` : null"><i class="i" :class="slice(e.watch.percent)"></i>assistindo {{ e.watch.percent }}%<template v-if="e.watch.source"> · {{ e.watch.source }}</template></span>
                 <span v-else class="tag seen" :title="e.watch.source ? `Visto na ${e.watch.source}` : null"><i class="i i-check"></i>assistido<template v-if="e.watch.source"> · {{ e.watch.source }}</template></span>
@@ -50,6 +50,7 @@ const slice = (p) => `i-s${Math.min(8, Math.max(1, Math.round(p / 12.5)))}`;
               <span v-if="avail(e) && AVAIL[avail(e)]" class="tag" :class="AVAIL[avail(e)][0]">{{ AVAIL[avail(e)][1] }}</span>
             </span>
             <small>{{ e.air_date || '' }}</small>
+            <DubAlert v-if="e.has_file && e.portuguese === false" :k="`episode:${e.id}`" />
             <small v-if="V.watching[`episode:${e.id}`]" class="st">{{ V.watching[`episode:${e.id}`] }}</small>
           </div>
           <span v-if="!aired(e)" class="meta">estreia {{ e.air_date }}</span>

@@ -161,8 +161,10 @@ recusadas com o motivo e deixa escolher uma mesmo assim.
 **Botões (ícones, iguais em filmes, séries, animes e episódios):** ▶ sempre
 (o "Assistir" acima); ⬇ no que não está no servidor (pede ao Radarr/Sonarr,
 que baixa pelo qBittorrent; 🔔 quando nenhuma fonte tem agora: pede e fica de
-olho); 🗑 no que está; 🎙, discreto, no que está sem português (procura a
-dublagem na hora). Baixando, o ⬇ vira a porcentagem. Séries e animes abrem
+olho); 🗑 no que está; a etiqueta "sem dublagem" no que está sem português e,
+quando a dublagem automática já procurou e não achou, um aviso laranja com o
+motivo (`reason` do `GET /autodub`) e quando tenta de novo — um toque tenta na
+hora. Baixando, o ⬇ vira a porcentagem. Séries e animes abrem
 numa janela só, com as temporadas embutidas; no topo, "▶ T2·E3" toca o
 próximo episódio não assistido (tudo visto: T1·E1), e o ⬇ baixa os episódios
 já exibidos que faltam. O ⬇ de um episódio, e o da série por temporada, usa
@@ -188,7 +190,7 @@ legenda quando o áudio já é português.
 biblioteca sem áudio em português (nem no nome nem nas faixas que o mediainfo
 leu; fora os de idioma original português e os especiais) ganham a faixa PT-BR
 quando uma dublagem aparece nas fontes. Um arquivo que entra sem português
-(webhook "Download" do Radarr/Sonarr) é procurado na hora, como o 🎙 da
+(webhook "Download" do Radarr/Sonarr) é procurado na hora, como o aviso da
 página; o resto, a cada 6 h, um título por vez, com o
 site ocioso há 10 min e 30 s entre as buscas (no máximo 30 por passada); a
 busca é a do "Assistir" com a DHT sempre consultada, só versões com áudio em

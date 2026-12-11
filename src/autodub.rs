@@ -447,10 +447,10 @@ impl Orchestrator {
     }
 }
 
-/// Nenhuma dublagem nova: com todas as faixas conferidas, "nenhuma" (2
-/// dias); com faixas pendentes, "não sei" (1 h).
+/// Nenhuma dublagem nova: com tudo conferido, "nenhuma" (2 dias); com faixas
+/// pendentes ou versões sem parse, "não sei" (1 h).
 fn nothing_found(entry: &mut Entry, t: i64, coverage: crate::stream::Coverage) {
-    if coverage.pending > 0 {
+    if coverage.unsure() {
         entry.next = t + RETRY_PENDING;
         entry.note = coverage.note();
         return;
@@ -501,12 +501,22 @@ mod tests {
     fn pending_tracks_are_not_nothing() {
         use crate::stream::Coverage;
         let mut e = Entry::default();
-        nothing_found(&mut e, 1000, Coverage { asked: 65, pending: 51 });
+        nothing_found(&mut e, 1000, Coverage { asked: 65, pending: 51, ..Coverage::default() });
         assert_eq!((e.next, e.note.as_str()), (1000 + 3600, "faixas pendentes: 14 de 65 consultadas"));
-        nothing_found(&mut e, 1000, Coverage { asked: 65, pending: 0 });
+        nothing_found(&mut e, 1000, Coverage { asked: 65, pending: 0, ..Coverage::default() });
         assert_eq!((e.next, e.note.as_str()), (1000 + RETRY_NOTHING, "nenhuma dublagem nas fontes"));
         // filme ou série que não é anime: sem consulta de faixas, como antes
         nothing_found(&mut e, 1000, Coverage::default());
         assert_eq!(e.note, "nenhuma dublagem nas fontes");
+    }
+
+    #[test]
+    fn failed_parse_counts_as_unknown() {
+        use crate::stream::Coverage;
+        let mut e = Entry::default();
+        nothing_found(&mut e, 1000, Coverage { unparsed: 3, ..Coverage::default() });
+        assert_eq!((e.next, e.note.as_str()), (1000 + RETRY_PENDING, "3 versões sem parse do Sonarr/Radarr"));
+        nothing_found(&mut e, 1000, Coverage { asked: 10, pending: 2, unparsed: 1 });
+        assert_eq!(e.note, "faixas pendentes: 8 de 10 consultadas; 1 versões sem parse do Sonarr/Radarr");
     }
 }

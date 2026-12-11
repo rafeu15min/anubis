@@ -330,22 +330,35 @@ pub struct Candidate {
     pub(crate) raw: Value,
 }
 
-/// Quantas versões tiveram as faixas conferidas (Anime Tosho ou começo do
-/// torrent): `pending` > 0 é "não sei", nunca "não tem".
+/// O que a busca não conseguiu conferir: faixas sem resposta (Anime Tosho ou
+/// começo do torrent) e versões sem `parse` do Sonarr/Radarr. Qualquer uma
+/// delas é "não sei", nunca "não tem".
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Coverage {
     pub(crate) asked: usize,
     pub(crate) pending: usize,
+    /// versões cujo `parse` falhou (podiam ser a dublagem)
+    pub(crate) unparsed: usize,
 }
 
 impl Coverage {
     fn of(look: &Lookup) -> Self {
-        Self { asked: look.asked, pending: look.pending.len() }
+        Self { asked: look.asked, pending: look.pending.len(), ..Self::default() }
     }
 
-    /// "faixas pendentes: X de Y consultadas" (X: as que responderam).
+    /// Faltou conferir algo: sem dublagem achada, é "não sei".
+    pub(crate) fn unsure(&self) -> bool {
+        self.pending > 0 || self.unparsed > 0
+    }
+
+    /// "faixas pendentes: X de Y consultadas" (X: as que responderam) e/ou
+    /// "N versões sem parse do Sonarr/Radarr".
     pub(crate) fn note(&self) -> String {
-        format!("faixas pendentes: {} de {} consultadas", self.asked - self.pending, self.asked)
+        let parts = [
+            (self.pending > 0).then(|| format!("faixas pendentes: {} de {} consultadas", self.asked - self.pending, self.asked)),
+            (self.unparsed > 0).then(|| format!("{} versões sem parse do Sonarr/Radarr", self.unparsed)),
+        ];
+        parts.into_iter().flatten().collect::<Vec<_>>().join("; ")
     }
 }
 
@@ -687,6 +700,36 @@ pub(crate) fn series_name(t: &str) -> String {
         Some((n, y)) if y.trim_end_matches(')').chars().all(|c| c.is_ascii_digit()) => n.to_owned(),
         _ => t.to_owned(),
     }
+}
+
+/// O `parse` do Sonarr de cada versão, 8 ao mesmo tempo (com o romaji passam
+/// de 300): as que responderam e quantas falharam ("não sei", não "não é").
+async fn parse_releases(sonarr: &crate::services::Arr, found: Vec<Value>) -> (Vec<(Value, Value)>, usize) {
+    let mut done = vec![];
+    for chunk in found.chunks(8) {
+        let mut set: tokio::task::JoinSet<_> = chunk.iter().map(|r| parse_one(sonarr.clone(), r.clone())).collect();
+        while let Some(d) = set.join_next().await {
+            done.push(d);
+        }
+    }
+    let failed = done.iter().filter(|d| !matches!(d, Ok((_, Ok(_))))).count();
+    let parsed = done.into_iter().filter_map(|d| {
+        let (r, p) = d.ok()?;
+        Some((r, p.ok()?))
+    });
+    (parsed.collect(), failed)
+}
+
+async fn parse_one(sonarr: crate::services::Arr, r: Value) -> (Value, Result<Value>) {
+    let parsed = sonarr.parse(&scene_title(r["title"].as_str().unwrap_or_default())).await;
+    (r, parsed)
+}
+
+/// As versões da DHT com o `parse` de cada uma; `unparsed`: as sem resposta.
+#[derive(Default)]
+struct Dht {
+    parsed: Vec<(Value, Value)>,
+    unparsed: usize,
 }
 
 /// Um resultado do Prowlarr, julgado como o Sonarr julgaria: é desta série e
@@ -1895,7 +1938,7 @@ impl Orchestrator {
         let (raw, coverage) = match kind {
             Kind::Movie => {
                 let radarr = self.radarr.as_ref().context("Radarr não configurado")?;
-                (self.movie_releases_raw(&radarr.get_json(&format!("movie/{arr_id}")).await?, true).await?, Coverage::default())
+                self.movie_releases_raw(&radarr.get_json(&format!("movie/{arr_id}")).await?, true).await?
             }
             _ => self.episode_dub_releases(arr_id).await?,
         };
@@ -1932,7 +1975,7 @@ impl Orchestrator {
             }
         };
         let Some(c) = dubs.list.first() else {
-            let why = if dubs.coverage.pending > 0 { dubs.coverage.note() } else { "nenhuma dublagem avulsa nas fontes".into() };
+            let why = if dubs.coverage.unsure() { dubs.coverage.note() } else { "nenhuma dublagem avulsa nas fontes".into() };
             info!("{}: {why}", job.info.title);
             return DubChase::None;
         };
@@ -2140,16 +2183,17 @@ impl Orchestrator {
     /// As versões de um filme pelo Radarr e, em último caso (nenhuma
     /// aprovada), o catálogo da DHT (bitmagnet), julgado pelo perfil do filme.
     async fn movie_releases(&self, movie: &Value, always_dht: bool) -> Result<Vec<Candidate>> {
-        Ok(candidates(self.movie_releases_raw(movie, always_dht).await?))
+        Ok(candidates(self.movie_releases_raw(movie, always_dht).await?.0))
     }
 
-    /// As versões cruas (também as de zero fontes) de `movie_releases`.
-    async fn movie_releases_raw(&self, movie: &Value, always_dht: bool) -> Result<Vec<Value>> {
+    /// As versões cruas (também as de zero fontes) de `movie_releases`, e o que
+    /// ficou sem conferir na DHT.
+    async fn movie_releases_raw(&self, movie: &Value, always_dht: bool) -> Result<(Vec<Value>, Coverage)> {
         let radarr = self.radarr.as_ref().context("Radarr não configurado")?;
         let movie_id = movie["id"].as_i64().context("filme sem id")?;
         let mut list = radarr.releases(&format!("movieId={movie_id}")).await?;
         if self.cfg.bitmagnet.is_none() || (!always_dht && candidates(list.clone()).iter().any(|c| !c.rejected)) {
-            return Ok(list);
+            return Ok((list, Coverage::default()));
         }
         let name = movie["title"].as_str().unwrap_or_default().to_owned();
         let year = movie["year"].as_i64().filter(|y| *y > 0);
@@ -2162,23 +2206,10 @@ impl Orchestrator {
         let names: Vec<String> = [Some(name.clone()), pt.clone()].into_iter().flatten().map(|n| norm(&n)).collect();
         let with_year = |n: &str| year.map_or_else(|| n.to_owned(), |y| format!("{n} {y}"));
         let mut seen: HashSet<String> = list.iter().filter_map(|r| r["guid"].as_str().map(str::to_lowercase)).collect();
-        let mut extra = vec![];
-        for q in [Some(with_year(&name)), pt.as_deref().map(with_year)].into_iter().flatten() {
-            for r in self.bitmagnet_search(&q).await.unwrap_or_else(|e| {
-                warn!("bitmagnet: {e:#}");
-                vec![]
-            }) {
-                if !seen.insert(r["guid"].as_str().unwrap_or_default().to_lowercase()) {
-                    continue;
-                }
-                let Ok(parsed) = radarr.parse(r["title"].as_str().unwrap_or_default()).await else { continue };
-                if let Some(v) = judge_movie(&r, &parsed, &profile, movie, &names) {
-                    extra.push(v);
-                }
-            }
-        }
-        list.extend(extra);
-        Ok(list)
+        let queries: Vec<String> = [Some(with_year(&name)), pt.as_deref().map(with_year)].into_iter().flatten().collect();
+        let dht = self.dht_parsed(radarr, &queries, &mut seen, str::to_owned).await;
+        list.extend(dht.parsed.iter().filter_map(|(r, parsed)| judge_movie(r, parsed, &profile, movie, &names)));
+        Ok((list, Coverage { unparsed: dht.unparsed, ..Coverage::default() }))
     }
 
     /// As versões que o "assistir" consideraria, na ordem dele, sem baixar
@@ -2321,34 +2352,18 @@ impl Orchestrator {
             episode: e,
         };
         // as deste episódio (sem nota ainda) e, em anime, as faixas de cada uma
-        // (o `parse` de várias ao mesmo tempo: com o romaji passam de 300)
-        let mut mine: Vec<(Value, Value)> = vec![];
-        for chunk in found.chunks(8) {
-            let mut set = tokio::task::JoinSet::new();
-            for r in chunk {
-                let (sonarr, r) = (sonarr.clone(), r.clone());
-                set.spawn(async move {
-                    let parsed = sonarr.parse(&scene_title(r["title"].as_str().unwrap_or_default())).await;
-                    (r, parsed)
-                });
-            }
-            while let Some(done) = set.join_next().await {
-                if let Ok((r, Ok(parsed))) = done
-                    && judge(&r, &parsed, &profile, &wanted, None).is_some()
-                {
-                    mine.push((r, parsed));
-                }
-            }
-        }
+        let (parsed, unparsed) = parse_releases(sonarr, found).await;
+        let mine: Vec<(Value, Value)> = parsed.into_iter().filter(|(r, p)| judge(r, p, &profile, &wanted, None).is_some()).collect();
         let judged = started.elapsed();
         let mut look = if anime { self.tracks_of(mine.iter().map(|(r, _)| r), always_dht).await } else { Lookup::default() };
         // busca de dublagem: as mais prováveis ainda sem faixas, pelo começo do torrent
         if anime && always_dht {
             self.probe_heads(&mine.iter().map(|(r, _)| r).collect::<Vec<_>>(), &mut look, (s, e)).await;
         }
-        let coverage = Coverage::of(&look);
+        let mut coverage = Coverage { unparsed, ..Coverage::of(&look) };
+        let unparsed = if unparsed > 0 { format!(", {unparsed} sem parse do Sonarr") } else { String::new() };
         info!(
-            "{name} S{s:02}E{e:02}: {} versões deste episódio — buscas {searched:.1?}{partial}, nomes {:.1?}, faixas {:.1?} ({} de {})",
+            "{name} S{s:02}E{e:02}: {} versões deste episódio — buscas {searched:.1?}{partial}, nomes {:.1?}{unparsed}, faixas {:.1?} ({} de {})",
             mine.len(),
             judged - searched,
             started.elapsed() - judged,
@@ -2371,22 +2386,10 @@ impl Orchestrator {
                 Some(a) => Some(a),
                 None => absolute().await,
             };
-            let dht_queries = [Some(q_ep), Some(q_season), pt.as_deref().map(|pt| query(pt, None)), abs.map(|a| format!("{} {a}", query(&name, None))), Some(query(&name, None))];
-            for q in dht_queries.into_iter().flatten() {
-                for r in self.bitmagnet_search(&q).await.unwrap_or_else(|e| {
-                    warn!("bitmagnet: {e:#}");
-                    vec![]
-                }) {
-                    if !seen.insert(r["guid"].as_str().unwrap_or_default().to_lowercase()) {
-                        continue;
-                    }
-                    let title = r["title"].as_str().unwrap_or_default();
-                    let Ok(parsed) = sonarr.parse(&scene_title(title)).await else { continue };
-                    if let Some(v) = judge(&r, &parsed, &profile, &wanted, None) {
-                        out.push(v);
-                    }
-                }
-            }
+            let dht_queries: Vec<String> = [Some(q_ep), Some(q_season), pt.as_deref().map(|pt| query(pt, None)), abs.map(|a| format!("{} {a}", query(&name, None))), Some(query(&name, None))].into_iter().flatten().collect();
+            let dht = self.dht_parsed(sonarr, &dht_queries, &mut seen, scene_title).await;
+            coverage.unparsed += dht.unparsed;
+            out.extend(dht.parsed.iter().filter_map(|(r, parsed)| judge(r, parsed, &profile, &wanted, None)));
         }
         Ok((out, coverage))
     }
@@ -2419,6 +2422,32 @@ impl Orchestrator {
         by_probability(&mut list);
         let hashes: Vec<String> = list.iter().filter_map(|r| crate::tosho::info_hash(r)).take(max).collect();
         self.tosho.tracks(&hashes, limit).await
+    }
+
+    /// As versões da DHT (bitmagnet) para `queries`, sem as já vistas, com o
+    /// `parse` do Sonarr/Radarr de cada uma (`title_of`: o nome que vai ao
+    /// parse); as que o parse não respondeu contam à parte ("não sei").
+    async fn dht_parsed(&self, arr: &crate::services::Arr, queries: &[String], seen: &mut HashSet<String>, title_of: fn(&str) -> String) -> Dht {
+        let mut found: Vec<Value> = vec![];
+        for q in queries {
+            let res = self.bitmagnet_search(q).await;
+            if let Err(e) = &res {
+                warn!("bitmagnet: {e:#}");
+            }
+            found.extend(res.unwrap_or_default());
+        }
+        found.retain(|r| seen.insert(r["guid"].as_str().unwrap_or_default().to_lowercase()));
+        let mut dht = Dht::default();
+        for r in found {
+            match arr.parse(&title_of(r["title"].as_str().unwrap_or_default())).await {
+                Ok(parsed) => dht.parsed.push((r, parsed)),
+                Err(_) => dht.unparsed += 1,
+            }
+        }
+        if dht.unparsed > 0 {
+            warn!("DHT: {} versões sem parse do Sonarr/Radarr (contam como \"não sei\")", dht.unparsed);
+        }
+        dht
     }
 
     /// Magnet direto, ou o .torrent do link de download (que pode redirecionar
@@ -2926,6 +2955,35 @@ fn progress_update(t: f64, duration: f64) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sonarr de mentira: `parse` com "falha" no nome responde 500; o resto, `{}`.
+    async fn fake_arr() -> crate::services::Arr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let fail = String::from_utf8_lossy(&buf[..n]).contains("falha");
+                let res: &[u8] = if fail { b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n" } else { b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}" };
+                let _ = sock.write_all(res).await;
+            }
+        });
+        crate::services::Arr::new("Sonarr", &base, "chave").unwrap()
+    }
+
+    #[tokio::test]
+    async fn failed_parse_is_counted_not_dropped() {
+        let arr = fake_arr().await;
+        let found: Vec<Value> = ["Serie S01E01 1080p", "Serie falha S01E01", "Serie S01E01 720p"].iter().map(|t| json!({ "title": t })).collect();
+        let (parsed, unparsed) = parse_releases(&arr, found).await;
+        assert_eq!((parsed.len(), unparsed), (2, 1));
+        // sem dublagem achada, a versão sem parse é "não sei"
+        let c = Coverage { unparsed, ..Coverage::default() };
+        assert!(c.unsure());
+        assert!(!Coverage::default().unsure());
+    }
 
     /// Os 47 nomes reais do Lazarus (S01E06/E13, 11/12/2026), com seeders, o
     /// idioma que o Sonarr leu do nome e as faixas do Anime Tosho (quando tem).

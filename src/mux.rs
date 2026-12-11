@@ -1766,6 +1766,75 @@ mod tests {
         }
     }
 
+    /// Vídeo, dublagem comparada e PT (onde cortar) de três WAVs mono, pela
+    /// mesma linha do `sync_energies`.
+    fn decode_three(video: &str, dub: &str, pt: &str, secs: f64) -> Energies {
+        let bytes = run("ffmpeg", &decode_args(&[video.into(), dub.into(), pt.into()], &[(0, 0), (1, 0), (2, 0)], secs));
+        let mut out = vec![vec![]; 3];
+        bytes.chunks_exact(RATE / FPS * 6).for_each(|c| push_frame(&mut out, c));
+        let (pt, dub) = (out.pop().unwrap(), out.pop().unwrap());
+        Energies { video: out.pop().unwrap(), dub, pt }
+    }
+
+    fn e13(name: &str) -> String {
+        let dir = std::env::var("ANUBIS_E13").unwrap_or_else(|_| std::env::temp_dir().join("e13").to_string_lossy().into_owned());
+        format!("{dir}/{name}")
+    }
+
+    // Par real do Lazarus S01E13 (biblioteca Cryon BD × ToonsHub MAX), que
+    // recusava com um falso "+0,18 s entre 21:54,6 e 22:10,1" na música de
+    // encerramento. Verdade (C0, xcorr da onda): +3,01 s até 11:41 e +3,68 s
+    // depois (degrau num trecho calado de 11:41 a 11:44), constante até o fim.
+    // WAVs mono 8 kHz em ANUBIS_E13 (ou $TMPDIR/e13): lib_jpn, lib_eng,
+    // dub_eng, dub_por. Binário --ignored e13_real_pair --nocapture
+    #[test]
+    #[ignore]
+    fn e13_real_pair() {
+        let (vdur, ddur) = (1436.045, 1452.48);
+        let pt = Track { n: 0, lang: "por".into(), title: String::new(), channels: 1 };
+        let mut failed = vec![];
+        // o que o `pick_tracks` escolhe (inglês × inglês) e o japonês × PT
+        for (video, dub) in [("lib_eng", "dub_eng"), ("lib_jpn", "dub_por")] {
+            let t0 = std::time::Instant::now();
+            let e = decode_three(&e13(&format!("{video}.wav")), &e13(&format!("{dub}.wav")), &e13("dub_por.wav"), ddur + 1.0);
+            let decoded = t0.elapsed().as_secs_f64();
+            let counted = sync_counted(&e, vdur, ddur);
+            let measures = counted.as_ref().map_or(0, |(_, n)| *n);
+            let r = counted.map(|(r, _)| r);
+            let said = r.as_ref().map_or_else(|e| format!("{e:#}"), |r| r.segments.iter().map(|s| format!("{:+.3} s desde {:.2} s", s.offset_s, s.start_video_s)).collect::<Vec<_>>().join("; "));
+            eprintln!("{video} × {dub}: decodificado {decoded:.1} s, detecção {:.2} s, {measures} janelas → {said}", t0.elapsed().as_secs_f64() - decoded);
+            let Ok(sync) = r else {
+                failed.push(video);
+                continue;
+            };
+            // o corte no meio de 11:41-11:44 (±3 s), nenhum perto do min 22
+            if !segments_near(&sync, &[(0.0, 3.01), (702.5, 3.68)], 3.0) {
+                failed.push(video);
+                continue;
+            }
+            // a PT juntada por trechos, medida de novo contra o vídeo
+            let out = std::env::temp_dir().join(format!("anubis-juntado-e13-{video}.wav")).to_string_lossy().into_owned();
+            let filter = format!("[0:a:0]{}[dub]", dub_chain(&pt, &sync));
+            run("ffmpeg", &["-nostdin", "-y", "-loglevel", "error", "-i", &e13("dub_por.wav"), "-filter_complex", &filter, "-map", "[dub]", "-ar", "8000", &out].map(String::from));
+            let j = decode_local(&e13("lib_jpn.wav"), &out, vdur + 1.0);
+            let (v, d) = (onsets(&j.video), onsets(&j.dub));
+            let cut = sync.segments[1].start_video_s;
+            let residual: Vec<f64> = (2..47)
+                .map(|i| f64::from(i) * 30.0)
+                .filter(|at| (at - cut).abs() > 12.0)
+                .filter_map(|at| crate::syncscan::probe(&v, &d, at - 10.0, 20.0, 0.0, 3.0))
+                .filter(|p| p.sharpness >= MIN_SHARPNESS)
+                .map(|p| p.offset)
+                .collect();
+            let worst = residual.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+            eprintln!("  junção (PT × japonês): {} janelas confiáveis, pior resíduo {worst:.3} s", residual.len());
+            if residual.len() < 10 || worst > 0.1 {
+                failed.push(video);
+            }
+        }
+        assert!(failed.is_empty(), "falharam: {failed:?}");
+    }
+
     #[test]
     fn picks_the_dub_and_the_matching_original() {
         let t = |n, lang: &str, title: &str| Track { n, lang: lang.into(), title: title.into(), channels: 6 };

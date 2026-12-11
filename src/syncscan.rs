@@ -15,6 +15,9 @@
 //!    picos de atividade em volta; vale uma janela muito nítida sozinha ou
 //!    duas que concordam (um valor isolado e fraco não é salto). Medidas
 //!    memorizadas, orçamento que cresce com os saltos achados, com teto.
+//!    Uma discordância só vira salto com os dois lados confiáveis (janela
+//!    forte e o mesmo atraso em duas independentes, remedido se preciso);
+//!    lado fraco sai das âncoras e o trecho herda o vizinho (lacuna).
 //! 3. Com o intervalo do tamanho de uma janela, o quadro do salto sai da
 //!    concordância quadro a quadro com um atraso antes e o outro depois.
 //! 4. Corte no ponto mais quieto da faixa PT da dublagem a ±1 s dele; sem
@@ -401,6 +404,11 @@ impl<'a> Scan<'a> {
         if agree && span <= COVER {
             return Ok(());
         }
+        // só vira salto com os dois lados confiáveis (remedidos se preciso)
+        let weak = if agree { vec![] } else { self.weak_sides(a, b) };
+        if !weak.is_empty() {
+            return self.inherit(&weak);
+        }
         if !agree && span <= WINDOW {
             return self.pin(a, b);
         }
@@ -430,6 +438,67 @@ impl<'a> Scan<'a> {
         }
         let why = if self.short { format!(" (acabou o orçamento de {} medidas)", self.budget()) } else { String::new() };
         bail!("nenhuma medida confiável entre os min {:.1} e {:.1}{why}", a.at / 60.0, b.at / 60.0)
+    }
+
+    /// As janelas confirmadas com o atraso de `m`, contíguas a ele no vídeo
+    /// (sem uma discordante no meio), uma por centro.
+    fn support(&self, m: &Probe) -> Vec<Probe> {
+        let mut v = self.probes.clone();
+        v.sort_by(|x, y| x.at.total_cmp(&y.at));
+        v.dedup_by(|x, y| frames(x.at) == frames(y.at) && (x.offset - y.offset).abs() <= TOLERANCE);
+        let i = v.partition_point(|p| p.at < m.at);
+        let same = |p: &&Probe| (p.offset - m.offset).abs() <= TOLERANCE;
+        v[..i].iter().rev().take_while(same).chain(v[i..].iter().take_while(same)).copied().collect()
+    }
+
+    /// Lado confiável de uma discordância: nitidez forte e o mesmo atraso em
+    /// duas janelas independentes (a longa do caminho rápido, 120 s, vale
+    /// por várias). Na música de encerramento do Lazarus S01E13 (inglês ×
+    /// inglês) duas janelas fracas (7,4 e 5,7) concordaram num atraso 0,18 s
+    /// errado e viraram um salto falso.
+    fn firm(&self, m: &Probe) -> bool {
+        let run = self.support(m);
+        run.iter().any(|p| p.sharpness >= SURE_SHARPNESS) && (run.len() >= 2 || run.iter().any(|p| p.len > 2.0 * WIDE_WINDOW))
+    }
+
+    /// Um lado não confiável é remedido com o atraso dele: os picos de
+    /// atividade de `lo..=hi` e uma janela de 80 s no ponto; as que
+    /// concordam entram nas confirmadas.
+    fn confirm(&mut self, m: Probe, lo: f64, hi: f64) -> bool {
+        if self.firm(&m) {
+            return true;
+        }
+        let mut tries: Vec<(f64, f64)> = self.spots(m.at, lo, hi).into_iter().map(|c| (c, WINDOW)).collect();
+        tries.push((m.at, 2.0 * WIDE_WINDOW));
+        tries.into_iter().any(|(c, len)| self.agrees(m, c, len))
+    }
+
+    /// Uma janela a mais em `c` concorda com `m`? Entra nas confirmadas e
+    /// diz se `m` ficou confiável.
+    fn agrees(&mut self, m: Probe, c: f64, len: f64) -> bool {
+        let p = if len > WIDE_WINDOW { self.probe(c, len, m.offset, MARGIN) } else { self.adaptive(c, m.offset, MARGIN) };
+        let Some(p) = p.filter(|p| (p.offset - m.offset).abs() <= TOLERANCE) else { return false };
+        self.probes.push(p);
+        self.firm(&m)
+    }
+
+    /// Os lados de `a..b` que seguem fracos depois de remedidos.
+    fn weak_sides(&mut self, a: Probe, b: Probe) -> Vec<Probe> {
+        let sides = [(a, a.at - WIDE_WINDOW, a.at), (b, b.at, b.at + WIDE_WINDOW)];
+        sides.into_iter().filter(|&(m, lo, hi)| !self.confirm(m, lo, hi)).map(|s| s.0).collect()
+    }
+
+    /// Discordância com um lado fraco mesmo remedido: não é salto. O lado
+    /// fraco sai das âncoras e o trecho herda o vizinho (lacuna registrada).
+    /// Sem orçamento para remedir, recusa (herdar esconderia um salto).
+    fn inherit(&mut self, weak: &[Probe]) -> Result<()> {
+        if self.short {
+            bail!("nenhuma medida confiável perto do min {:.1} (acabou o orçamento de {} medidas)", weak[0].at / 60.0, self.budget());
+        }
+        let key = |p: &Probe| (frames(p.at), frames(p.offset));
+        self.marks.retain(|m| !weak.iter().any(|w| key(w) == key(m)));
+        self.holes += 1;
+        Ok(())
     }
 
     /// O quadro exato do salto entre `a` e `b`.
@@ -509,7 +578,8 @@ impl<'a> Scan<'a> {
         let expected = segments[segment_at(segments, t, WINDOW + CUT_RADIUS)?].offset_s;
         let (offset, first, last) = self.measure_at(t, t - WINDOW / 2.0, t + WINDOW / 2.0, expected, MARGIN)?;
         let at = |at: f64| Probe { at, offset, sharpness: MIN_SCAN_SHARPNESS, len: WINDOW };
-        ((offset - expected).abs() > TOLERANCE).then(|| (at(first), at(last)))
+        // só um atraso confiável (remedido se preciso) reabre o intervalo
+        ((offset - expected).abs() > TOLERANCE && self.confirm(at(first), first - WINDOW, last + WINDOW)).then(|| (at(first), at(last)))
     }
 
     /// Reabre só o intervalo entre as âncoras vizinhas de `first..last`:
@@ -543,15 +613,17 @@ impl<'a> Scan<'a> {
     }
 
     /// Conferência virtual: cada janela confiável longe dos cortes bate com o
-    /// atraso do seu trecho, e todo trecho é explicado por alguma.
+    /// atraso do seu trecho (uma fraca que discorda é lacuna, como as que não
+    /// viram salto), e todo trecho é explicado por alguma.
     fn verify(&self, segments: &[Segment]) -> Result<()> {
         let mut explained = vec![false; segments.len()];
         for p in &self.probes {
             let Some(i) = segment_at(segments, p.at, p.len / 2.0 + CUT_RADIUS) else { continue };
-            if (p.offset - segments[i].offset_s).abs() > TOLERANCE {
+            let off = (p.offset - segments[i].offset_s).abs() > TOLERANCE;
+            if off && p.sharpness >= SURE_SHARPNESS {
                 bail!("a janela do min {:.1} mede {:+.2} s, o trecho diz {:+.2} s", p.at / 60.0, p.offset, segments[i].offset_s);
             }
-            explained[i] = true;
+            explained[i] |= !off;
         }
         match explained.iter().position(|e| !e) {
             Some(i) => bail!("nenhuma janela confirma o trecho a partir do min {:.1}", segments[i].start_video_s / 60.0),
@@ -718,6 +790,32 @@ mod tests {
         let truth = [(0.0, 3.0), (500.0, 3.6), (560.0, 3.0)];
         assert_eq!(segments.len(), 3, "{segments:?}");
         assert!(segments.iter().zip(truth).all(|(s, (at, o))| (s.start_video_s - at).abs() <= 1.0 && (s.offset_s - o).abs() < 0.011), "{segments:?}");
+    }
+
+    #[test]
+    fn a_jump_side_needs_strong_and_repeated_windows() {
+        let (video, dub) = (noisy(10_000, 1), noisy(10_000, 2));
+        let s = Signals { video: &video, dub: &dub, pt: &dub };
+        let mut sc = Scan::new(&s, 100.0);
+        let w = |at, offset, sharpness| Probe { at, offset, sharpness, len: WINDOW };
+        // E13: duas fracas concordando num atraso errado não são um lado confiável
+        sc.probes = vec![w(1330.0, 3.86, 7.4), w(1364.0, 3.83, 5.7)];
+        assert!(!sc.firm(&w(1330.0, 3.86, 7.4)));
+        // uma forte sozinha também não; com outra que concorda, sim
+        sc.probes = vec![w(700.0, 3.68, 14.4)];
+        assert!(!sc.firm(&sc.probes[0].clone()));
+        sc.probes.push(w(720.0, 3.68, 6.0));
+        assert!(sc.firm(&w(700.0, 3.68, 14.4)));
+        // separadas por uma discordante, não se somam
+        sc.probes.insert(1, w(710.0, 3.01, 20.0));
+        assert!(!sc.firm(&w(700.0, 3.68, 14.4)));
+        // a janela longa (120 s) do caminho rápido vale sozinha
+        sc.probes = vec![anchor(1205.0, 3.68)];
+        assert!(sc.firm(&anchor(1205.0, 3.68)));
+        // lado fraco: sai das âncoras, lacuna registrada, sem salto
+        sc.marks = vec![anchor(1205.0, 3.68), w(1330.0, 3.86, 7.4)];
+        sc.inherit(&[w(1330.0, 3.86, 7.4)]).unwrap();
+        assert_eq!((sc.marks.len(), sc.holes, sc.jumps.len()), (1, 1, 0));
     }
 
     #[test]

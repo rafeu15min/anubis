@@ -175,7 +175,10 @@ function barMove(e) {
 function barUp(e) { dragging.value = false; if (total()) seek(frac(e) * total()); }
 
 // ---- controles
-const toggle = () => (v.value.paused ? v.value.play() : v.value.pause());
+const toggle = () => (v.value.paused ? v.value.play().catch(() => {}) : v.value.pause());
+// o mesmo ícone e rótulo nos dois botões de play/pausa (canto e meio)
+const playLabel = computed(() => (paused.value ? 'Tocar' : 'Pausar'));
+const playIcon = computed(() => (paused.value ? 'M8 5v14l11-7z' : 'M6 19h4V5H6v14zm8-14v14h4V5h-4z'));
 const skip = (s) => { seek(now() + s, 600); poke(); };
 function back() { if (history.state && history.state.back) router.back(); else router.push('/'); }
 const full = () => (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen()).catch(() => {});
@@ -767,6 +770,10 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="hint" :class="hint.cls">{{ hint.text }}</div>
+    <!-- play/pausa no meio: o mesmo ícone do canto, some junto com os controles
+         (o clique conta como movimento: tocando, eles somem em 3 s); o toque
+         nele não vira gesto (UI inclui button) e o clique não sobe -->
+    <button v-show="!msg.on && hint.cls !== 'm'" class="cplay" :title="playLabel" :aria-label="playLabel" @click.stop="toggle(); poke()"><svg viewBox="0 0 24 24" aria-hidden="true"><path :d="playIcon"/></svg></button>
     <div class="center"><div class="spin"></div><div class="msg" :class="{ on: msg.on }">{{ msg.text }}<p v-if="msg.on && panel.jf"><a :href="panel.jf">Abrir no Jellyfin</a></p></div></div>
 
     <div class="osd bottom">
@@ -784,7 +791,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="controls">
         <button title="Voltar 10 s (←)" aria-label="Voltar 10 s" @click="skip(-10)"><svg viewBox="0 0 24 24"><path d="M11.99 5V1l-5 5 5 5V7c3.31 0 6 2.69 6 6s-2.69 6-6 6-6-2.69-6-6h-2c0 4.42 3.58 8 8 8s8-3.58 8-8-3.58-8-8-8z"/><text x="12" y="16" font-size="6.5" text-anchor="middle" font-family="sans-serif">10</text></svg></button>
-        <button class="big" title="Play/pausa (espaço)" aria-label="Play/pausa" @click="toggle"><svg viewBox="0 0 24 24"><path :d="paused ? 'M8 5v14l11-7z' : 'M6 19h4V5H6v14zm8-14v14h4V5h-4z'"/></svg></button>
+        <button class="big" :title="`${playLabel} (espaço)`" :aria-label="playLabel" @click="toggle"><svg viewBox="0 0 24 24"><path :d="playIcon"/></svg></button>
         <button title="Avançar 10 s (→)" aria-label="Avançar 10 s" @click="skip(10)"><svg viewBox="0 0 24 24"><path d="M12.01 5V1l5 5-5 5V7c-3.31 0-6 2.69-6 6s2.69 6 6 6 6-2.69 6-6h2c0 4.42-3.58 8-8 8s-8-3.58-8-8 3.58-8 8-8z"/><text x="12" y="16" font-size="6.5" text-anchor="middle" font-family="sans-serif">10</text></svg></button>
         <span class="spacer"></span>
         <button class="cc" :class="{ on: subSel >= 0 }" title="Legendas (C)" aria-label="Legendas" @click.stop="openMenu('subs')"><svg viewBox="0 0 24 24"><path d="M19 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2zm-8 7H9.5v-.5h-2v3h2V13H11v1a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v1zm7 0h-1.5v-.5h-2v3h2V13H18v1a1 1 0 0 1-1 1h-3a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v1z"/></svg></button>
@@ -852,6 +859,16 @@ html.player-on, html.player-on body { height: 100%; overflow: hidden; background
 .player .center { position: fixed; inset: 0; display: grid; place-items: center; pointer-events: none; }
 .player .spin { width: 56px; height: 56px; border: 4px solid rgba(255,255,255,.2); border-top-color: var(--played); border-radius: 50%; animation: girar 1s linear infinite; display: none; }
 .player.waiting .spin { display: block; }
+/* play/pausa no meio: só o ícone (sem fundo), alvo de 88 px invisível; a
+   sombra fina do traço o mantém legível sobre cena clara. Carregando, cede o
+   lugar ao indicador; bloqueada, só o cadeado */
+.player .cplay { position: fixed; top: 50%; left: 50%; width: 88px; height: 88px; transform: translate(-50%, -50%); z-index: 4; transition: opacity .25s; }
+.player .cplay:hover { background: transparent; }
+.player .cplay:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.player .cplay svg { width: 64px; height: 64px; filter: drop-shadow(0 0 1px #000) drop-shadow(0 0 1px #000) drop-shadow(0 1px 3px rgba(0,0,0,.5)); }
+.player.hidden .cplay { opacity: 0; pointer-events: none; }
+.player.waiting .cplay, .player.locked .cplay { display: none; }
+@media (prefers-reduced-motion: reduce) { .player .osd, .player .panel, .player .cplay { transition: none; } }
 /* total somado dos toques duplos, do lado tocado */
 .player .hint { position: fixed; top: 50%; transform: translateY(-50%); padding: 10px 18px; border-radius: 24px; background: rgba(0,0,0,.55); font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; opacity: 0; transition: opacity .2s; pointer-events: none; }
 .player .hint.l { left: 10%; opacity: 1; }

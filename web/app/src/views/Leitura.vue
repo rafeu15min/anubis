@@ -208,7 +208,7 @@ const sugKey = (s) => s.key;
           <button v-else class="chip-plus" type="button" :disabled="themeBusy" title="Adicionar tema de busca" aria-label="Adicionar tema de busca" @click="openAdd"><i class="i i-plus"></i></button>
           <span v-if="shelf.montando" class="meta">montando as fileiras de novo…</span>
         </div>
-        <p v-if="shelf.preparando && !rows.length" class="msg">Montando Para você, Destaques, Lançamentos e Populares no Brasil (o primeiro leva alguns minutos)…</p>
+        <p v-if="shelf.preparando && !rows.length" class="msg">Montando Para você, Destaques, Lançamentos e Populares no Brasil; da primeira vez leva alguns minutos…</p>
         <template v-for="r in rows" :key="r.title">
           <h2>{{ r.title }}</h2>
           <Rail :items="r.items" :item-key="sugKey" v-slot="{ item, copy }">
@@ -238,7 +238,7 @@ const sugKey = (s) => s.key;
       <template v-if="card?.book">
         <h3>{{ card.book.title }}</h3>
         <p class="meta">{{ card.book.author || 'autor desconhecido' }} · {{ card.book.ext.toUpperCase() }} · {{ (card.book.size / 1048576).toFixed(1) }} MB</p>
-        <p>{{ card.book.lido ? 'Lido.' : card.book.progress == null ? 'Ainda não aberto no Kindle.' : `Em ${pct(card.book.progress)} (sincronizado pelo KOReader).` }}</p>
+        <p>{{ card.book.lido ? 'Lido.' : card.book.progress == null ? 'Ainda não aberto no Kindle.' : `Em ${pct(card.book.progress)}.` }}</p>
         <p class="meta">{{ card.book.path }}</p>
         <div class="acts">
           <a class="icon" :href="`https://drive.google.com/file/d/${encodeURIComponent(card.book.drive_id)}/view`" target="_blank" rel="noopener" title="Abrir no Drive" aria-label="Abrir no Drive"><i class="i i-cloud"></i></a>
@@ -253,7 +253,7 @@ const sugKey = (s) => s.key;
         <p v-if="card.sug.reason">{{ card.sug.reason }}.</p>
         <p v-if="card.sug.estante" class="meta">Já está na estante: {{ card.sug.estante }}</p>
         <p v-else-if="card.sug.key.startsWith('oa:')" class="meta">{{ card.sug.pdf ? 'Acesso livre: o PDF vai direto para o Drive.' : 'Sem PDF direto: abra na fonte.' }}</p>
-        <p v-else class="meta">{{ card.sug.portuguese ? 'Tem edição em português.' : 'Sem edição em português conhecida (a busca tenta mesmo assim).' }}</p>
+        <p v-else class="meta">{{ card.sug.portuguese ? 'Tem edição em português.' : 'Sem edição em português conhecida; a busca procura mesmo assim.' }}</p>
         <div class="acts">
           <select v-if="card.fromSearch || S.tab === 'livros'" v-model="cat" title="Pasta no Drive" aria-label="Pasta no Drive">
             <option v-for="f in (card.fromSearch ? ALL_FOLDERS : FOLDERS[S.tab])" :key="f" :value="f">{{ f }}</option>

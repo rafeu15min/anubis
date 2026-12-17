@@ -22,7 +22,7 @@ watch(() => [props.kind, props.id], async ([kind, id]) => {
           <div class="prov"><span v-for="p in o.providers" :key="p.name"><img v-if="p.logo" :src="p.logo" alt="">{{ p.name }}</span></div>
         </template>
       </div>
-      <p class="meta">O TMDB não informa o idioma do áudio; nos serviços brasileiros a dublagem costuma estar disponível.
+      <p class="meta">O idioma do áudio não é informado; nos serviços brasileiros a dublagem costuma estar disponível.
         <template v-if="d.link"><a :href="d.link" target="_blank" rel="noopener">Links para cada serviço</a> · </template>dados do JustWatch via TMDB</p>
     </template>
     <p v-else class="meta">Não está em nenhum serviço de streaming no Brasil agora.</p>

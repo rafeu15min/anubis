@@ -532,7 +532,7 @@ impl Orchestrator {
             _ => ids.series,
         };
         (fallback.is_some() && item["qualityProfileId"].as_i64() == fallback)
-            .then(|| "Sem versão dublada em nenhuma fonte: vem legendada (troca pela dublada se ela surgir)".to_owned())
+            .then(|| "Nenhuma versão dublada encontrada: vem a legendada, trocada pela dublada quando ela aparecer".to_owned())
     }
 
     /// "Dublagem não encontrada, instalar legendado?" — sim: o filme ou a

@@ -30,9 +30,9 @@ const dub = computed(() => {
       <h3>{{ it.title }}<span v-if="it.year" class="meta"> ({{ it.year }})</span></h3>
       <div class="row">
         <span v-for="t in tags" :key="t" class="tag">{{ t }}</span>
-        <span v-if="it.avail === 'subbed'" class="tag sub" title="Os indexadores só têm no idioma original, com legenda">somente legendado</span>
+        <span v-if="it.avail === 'subbed'" class="tag sub" title="Só há versões no idioma original, com legenda">somente legendado</span>
         <span v-else-if="it.avail === 'nothing'" class="tag">sem fonte</span>
-        <span v-else-if="it.avail === 'unknown'" class="tag">{{ it.uncertain ? 'não deu para conferir agora — tento de novo em 1 h' : 'conferindo as fontes…' }}</span>
+        <span v-else-if="it.avail === 'unknown'" class="tag">{{ it.uncertain ? 'não deu para conferir agora; nova tentativa em 1 h' : 'conferindo as fontes…' }}</span>
         <span v-if="it.available" class="tag">na biblioteca</span>
         <span v-if="dub" class="tag dub"><i class="i i-microphone" aria-hidden="true"></i>{{ dub }}</span>
       </div>
@@ -42,7 +42,7 @@ const dub = computed(() => {
         <Actions v-if="info" :k="k" :available="info.have > 0" :avail="it.avail" :requested="!(info.have > 0) && !!(it.requested || V.tracked[k])" :st="st"
           :play="info.next ? 'next' : 'none'" :next="info.next" :missing="info.have > 0 && !(st && ['downloading', 'importing'].includes(st.state)) ? info.missing : 0" />
         <Actions v-else :k="k" :available="available" :avail="it.avail" :requested="requested" :st="st" :play="it.kind === 'movie' ? 'watch' : 'open'" />
-        <small v-if="noSource" class="meta wide">Nenhuma das fontes conferidas tem este título agora. Pedindo (🔔), o {{ it.kind === 'movie' ? 'Radarr' : 'Sonarr' }} fica de olho e baixa quando ele aparecer.</small>
+        <small v-if="noSource" class="meta wide">Nenhuma fonte tem este título agora. Peça com o 🔔 e ele é baixado assim que aparecer.</small>
       </div>
       <div class="row status">
         <span v-if="V.watching[k]" class="state">{{ V.watching[k] }}</span>

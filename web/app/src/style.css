@@ -94,7 +94,6 @@ button.dubwarn:hover { background: color-mix(in srgb, var(--warn) 18%, transpare
 button.dubwarn:focus-visible { outline: 2px solid var(--warn); outline-offset: 2px; }
 button.dubwarn[aria-disabled=true] { cursor: progress; }
 button.dubwarn .i, button.dubwarn b, button.dubwarn u { color: var(--warn); }
-button.dubwarn small { display: block; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 
 .state { font-size: 13px; color: var(--info); }
 .progress { height: 6px; width: 100%; border-radius: 3px; background: var(--line); overflow: hidden; }

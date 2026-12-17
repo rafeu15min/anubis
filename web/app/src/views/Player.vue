@@ -416,7 +416,7 @@ const heights = computed(() => (M.value.height ? [M.value.height, ...[1080, 720,
 const autoStart = () => (M.value.mode === 'transcode' ? Math.min(T, M.value.height) : M.value.height);
 const curHeight = () => effH() || autoStart();
 const hLabel = (h) => (h === M.value.height ? `Original · ${h}p` : `${h}p`);
-const qualityLabel = computed(() => (quality.value === 'auto' ? `Automática (${curHeight()}p)` : hLabel(quality.value)));
+const qualityLabel = computed(() => (quality.value === 'auto' ? `Automática · ${curHeight()}p` : hLabel(quality.value)));
 const sizeIdx = computed(() => SIZES.findIndex(([x]) => x === subSize.value));
 const menuOpen = ref(false), menuPage = ref('main');
 watch(menuPage, () => { if (menuEl.value) menuEl.value.scrollTop = 0; });
@@ -521,10 +521,10 @@ function checkPace(d) {
   if (slowOffered || d.phase !== 'downloading' || !d.size || !dur || d.speed_mbps == null) { slowFor = 0; return; }
   const need = d.size / dur / 2 ** 20; // MB/s que o vídeo consome
   if (d.speed_mbps < need && aheadSecs() < 60) slowFor += 2; else slowFor = 0;
-  if (slowFor >= 30) { slowOffered = true; offerLighter(d, need); }
+  if (slowFor >= 30) { slowOffered = true; offerLighter(); }
 }
-async function offerLighter(d, need) {
-  slow.value = { head: `O download não está acompanhando esta versão: chega ${d.speed_mbps.toFixed(1)} MB/s e o vídeo precisa de ${need.toFixed(1)} MB/s. Vai travar à frente.`, loading: true, list: [], empty: 'Nenhuma versão mais leve com fontes suficientes agora.' };
+async function offerLighter() {
+  slow.value = { head: 'O download não está acompanhando esta versão e o vídeo vai travar mais à frente.', loading: true, list: [], empty: 'Nenhuma versão mais leve com fontes suficientes agora.' };
   let list = [];
   try { const r = await fetch(`${base}/lighter`); if (r.ok) list = await r.json(); } catch {}
   if (slow.value) { slow.value.list = list; slow.value.loading = false; }
@@ -534,7 +534,7 @@ async function offerBetter() {
   let list = [];
   try { const r = await fetch(`${base}/better`); if (r.ok) list = await r.json(); } catch {}
   if (!list.length || slow.value || !alive) return;
-  slow.value = { head: `Há uma versão melhor desta, mais acima na sua fila de qualidade (${list[0].quality.replace('-', ' ')}). A troca baixa a nova (dá para continuar assistindo enquanto baixa) e ela substitui a atual na biblioteca.`, loading: false, list: list.slice(0, 3) };
+  slow.value = { head: `Há uma versão melhor desta na sua fila de qualidade: ${list[0].quality.replace('-', ' ')}. A troca baixa a nova, dá para continuar assistindo enquanto isso, e ela substitui a atual na biblioteca.`, loading: false, list: list.slice(0, 3) };
 }
 async function swap(c) {
   slow.value.chosen = c.guid;
@@ -587,8 +587,8 @@ async function info() {
     stuck();
     if (d.media && MODE[d.media.mode]) t += MODE[d.media.mode];
     if (d.dub && d.dub.state === 'checking') t += ' · conferindo a sincronia da dublagem';
-    if (d.dub && d.dub.state === 'offset') t += ` · dublagem ressincronizada (${Math.abs(d.dub.seconds).toFixed(1).replace('.', ',')} s)`;
-    if (autoH.value) t += ` · qualidade automática em ${autoH.value}p (o vídeo travava)`;
+    if (d.dub && d.dub.state === 'offset') t += ' · sincronia da dublagem corrigida';
+    if (autoH.value) t += ` · qualidade reduzida para ${autoH.value}p para não travar`;
     if (d.error) t += ` — ${d.error}`;
     panel.text = t;
     panel.jf = d.jellyfin_url ? jf(d.jellyfin_url) : '';
@@ -719,7 +719,7 @@ onBeforeUnmount(() => {
         <button @click="menuPage = 'main'"><span>‹ Voltar</span></button>
         <button :class="{ sel: quality === 'auto' }" @click="setQuality('auto')"><span>Automática · começa em {{ autoStart() }}p</span></button>
         <button v-for="h in heights" :key="h" :class="{ sel: quality === h }" @click="setQuality(h)"><span>{{ hLabel(h) }}</span></button>
-        <small>A automática desce sozinha (720p → 480p → 360p) se o vídeo travar sem ser por falta de download.</small>
+        <small>A automática baixa a qualidade sozinha se o vídeo travar.</small>
       </template>
       <template v-else-if="menuPage === 'audio'">
         <button @click="menuPage = 'main'"><span>‹ Voltar</span></button>
@@ -736,7 +736,7 @@ onBeforeUnmount(() => {
         <h3>Legenda</h3>
         <button :class="{ sel: subSel < 0 }" @click="pickSub(-1)"><span>Desligada</span></button>
         <button v-for="(x, i) in subs" :key="i" :class="{ sel: i === subSel }" @click="pickSub(i)"><span>{{ x.label }}</span></button>
-        <small v-if="!subs.length">Nenhuma legenda ainda. O Bazarr procura sozinho; as embutidas aparecem quando o download termina.</small>
+        <small v-if="!subs.length">Nenhuma legenda ainda. A busca é automática; as que vêm no arquivo aparecem quando o download termina.</small>
       </template>
       <template v-else-if="menuPage === 'subadj'">
         <button @click="menuPage = 'subs'"><span>‹ Legendas</span></button>
@@ -758,7 +758,7 @@ onBeforeUnmount(() => {
       <template v-else>
         <button v-for="c in slow.list" :key="c.guid" :disabled="!!slow.chosen" @click="swap(c)">
           <template v-if="slow.chosen === c.guid">Trocando…</template>
-          <template v-else>Trocar por {{ c.quality }} · {{ mb(c.size) }} · {{ c.seeders }} fontes<br><small>{{ c.title }}</small></template>
+          <template v-else>Trocar por {{ c.quality }} · {{ mb(c.size) }}</template>
         </button>
         <small v-if="!slow.list.length">{{ slow.empty }}</small>
         <small v-if="slow.error">{{ slow.error }}</small>

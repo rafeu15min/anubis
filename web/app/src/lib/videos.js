@@ -221,7 +221,7 @@ export async function watchNow(k, guid, keep = false) {
   if (V.watching[k]) return;
   V.watching[k] = 'Procurando versão…';
   // a busca passa por todas as fontes; as protegidas pelo Cloudflare levam ~30 s
-  const slow = [setTimeout(() => { V.watching[k] = 'Buscando nas fontes…'; }, 8000), setTimeout(() => { V.watching[k] = 'Ainda buscando (até 1–2 min)…'; }, 30000)];
+  const slow = [setTimeout(() => { V.watching[k] = 'Buscando nas fontes…'; }, 8000), setTimeout(() => { V.watching[k] = 'Ainda buscando, pode levar até 2 min…'; }, 30000)];
   try {
     const d = await api('/watch', { method: 'POST', body: { kind, id, guid, keep } });
     V.pick = null;
@@ -235,7 +235,7 @@ export async function watchNow(k, guid, keep = false) {
       const onlyDub = some && d.candidates.every((c) => c.reasons.length && c.reasons.every((x) => /Custom Formats/i.test(x)));
       // dubladas que existem mas não tinham ninguém compartilhando agora
       const dead = (d.dead || []).length
-        ? `${d.dead.length === 1 ? 'A versão dublada encontrada não tem' : `As ${d.dead.length} versões dubladas encontradas não têm`} ninguém compartilhando agora (${d.dead.join('; ')}). `
+        ? `${d.dead.length === 1 ? 'A versão dublada encontrada está' : 'As versões dubladas encontradas estão'} sem fontes agora. `
         : '';
       V.pick = {
         k,
@@ -243,7 +243,7 @@ export async function watchNow(k, guid, keep = false) {
         onlyDub,
         title: onlyDub ? 'Dublagem não encontrada' : some ? 'Nenhuma versão passa no seu perfil de qualidade' : 'Nenhuma versão disponível',
         msg: dead + (onlyDub
-          ? `${dead ? '' : 'Nenhuma fonte tem a versão dublada. '}A primeira é a recomendada; a legenda em português aparece no player se vier no arquivo (as da Amazon costumam trazer).`
+          ? `${dead ? '' : 'Nenhuma fonte tem a versão dublada. '}A primeira é a recomendada; a legenda em português aparece no player quando vem no arquivo.`
           : some
             ? 'Todas as versões encontradas foram recusadas. Você pode assistir uma delas mesmo assim — o perfil não muda.'
             : 'As fontes não têm nenhuma versão com gente compartilhando agora.'),
@@ -323,10 +323,9 @@ export async function uninstall(k, ask = 'Apagar da biblioteca?') {
   V.busy[k] = true;
   try {
     const p = await api(`/library/${kind}/${id}`);
-    const files = p.files > 1 ? ` (${p.files} arquivos)` : '';
-    const seeding = p.torrents.length ? `\n\nSai junto do qBittorrent: ${p.torrents.join(', ')}.` : '';
-    const kept = p.kept.length ? `\n\nContinua no pacote que semeia (${p.kept.join(', ')}); esse espaço não volta.` : '';
-    if (!confirm(`${ask}\n\n${p.title}${files}: libera ${size(p.frees)}.${seeding}${kept}\n\nSai do disco e do Jellyfin e não é baixado de novo. Não dá para desfazer.`)) return false;
+    const seeding = p.torrents.length ? '\n\nO compartilhamento dele também para.' : '';
+    const kept = p.kept.length ? '\n\nUma parte continua guardada num pacote junto com outros episódios; esse espaço não volta.' : '';
+    if (!confirm(`${ask}\n\n${p.title}: libera ${size(p.frees)}.${seeding}${kept}\n\nSai do disco e do Jellyfin e não é baixado de novo. Não dá para desfazer.`)) return false;
     const d = await api(`/library/${kind}/${id}`, { method: 'DELETE' });
     if (d.errors.length) alert(`Apagado em parte: ${d.errors.join('; ')}`);
   } catch (e) {

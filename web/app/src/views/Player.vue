@@ -590,8 +590,6 @@ async function info() {
     stuck();
     if (d.media && MODE[d.media.mode]) t += MODE[d.media.mode];
     if (d.dub && d.dub.state === 'checking') t += ' · conferindo a sincronia da dublagem';
-    if (d.dub && d.dub.state === 'offset') t += ' · sincronia da dublagem corrigida';
-    if (autoH.value) t += ` · qualidade reduzida para ${autoH.value}p para não travar`;
     if (d.error) t += ` — ${d.error}`;
     panel.text = t;
     panel.jf = d.jellyfin_url ? jf(d.jellyfin_url) : '';
@@ -722,7 +720,6 @@ onBeforeUnmount(() => {
         <button @click="menuPage = 'main'"><span>‹ Voltar</span></button>
         <button :class="{ sel: quality === 'auto' }" @click="setQuality('auto')"><span>Automática · começa em {{ autoStart() }}p</span></button>
         <button v-for="h in heights" :key="h" :class="{ sel: quality === h }" @click="setQuality(h)"><span>{{ hLabel(h) }}</span></button>
-        <small>A automática baixa a qualidade sozinha se o vídeo travar.</small>
       </template>
       <template v-else-if="menuPage === 'audio'">
         <button @click="menuPage = 'main'"><span>‹ Voltar</span></button>

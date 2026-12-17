@@ -28,8 +28,6 @@ const muxText = computed(() => {
   const m = mux.value;
   let t = MUX[m.step] || m.step;
   if (m.step === 'downloading') t += m.auto ? ` ${pct(m.audio.progress)}` : ` · vídeo ${pct(m.video.progress)} · dublagem ${pct(m.audio.progress)}`;
-  // atraso e velocidade medidos ficam na API; a tela só diz se precisou corrigir
-  if (m.sync && m.step !== 'failed') t += Math.abs(m.sync.offset) < 0.05 && Math.abs(m.sync.speed - 1) <= 1e-6 ? ' · já em sincronia' : ' · sincronia corrigida';
   return t;
 });
 const muxDone = computed(() => (mux.value.auto ? mux.value.audio.progress : (mux.value.video.progress + mux.value.audio.progress) / 2));

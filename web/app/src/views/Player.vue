@@ -73,8 +73,10 @@ const aud = ref(0), quality = ref('auto'), autoH = ref(null);
 let forceConv = false;
 const QKEY = 'anubis.qualidade', AKEY = 'anubis.audio', RKEY = 'anubis.velocidade';
 const effH = () => (quality.value === 'auto' ? autoH.value : quality.value);
-const needsConvert = () => (!!M.value.mode && M.value.mode !== 'direct') || forceConv || aud.value > 0 || (!!effH() && !!M.value.height && effH() < M.value.height);
-const streamUrl = (t) => `${base}/stream.mp4?t=${t.toFixed(1)}` + (aud.value ? `&a=${aud.value}` : '') + (effH() ? `&h=${effH()}` : '');
+// legenda embutida enquanto baixa: vem junto com o vídeo convertido (faixa 0:s:N)
+const liveSub = () => (subSel.value >= 0 ? subs.value[subSel.value]?.live ?? null : null);
+const needsConvert = () => (!!M.value.mode && M.value.mode !== 'direct') || forceConv || aud.value > 0 || liveSub() !== null || (!!effH() && !!M.value.height && effH() < M.value.height);
+const streamUrl = (t) => `${base}/stream.mp4?t=${t.toFixed(1)}` + (aud.value ? `&a=${aud.value}` : '') + (effH() ? `&h=${effH()}` : '') + (liveSub() !== null ? `&s=${liveSub()}` : '');
 // abre o vídeo em `t`: direto (o <video> busca sozinho) ou convertido a partir de `t`
 function openAt(t) {
   converted = needsConvert();
@@ -345,8 +347,10 @@ let subTrack = null;
 function applySub() {
   const vid = v.value;
   vid.querySelectorAll('track').forEach((t) => t.remove());
+  stopLive();
   if (subSel.value < 0) return;
   const s = subs.value[subSel.value];
+  if (s.live != null) { startLive(s); return; }
   const t = document.createElement('track');
   t.kind = 'subtitles';
   t.srclang = s.lang;
@@ -355,14 +359,63 @@ function applySub() {
   t.src = `${base}/subs/${subSel.value}?shift=${converted ? offset.toFixed(1) : 0}`;
   t.default = true;
   vid.appendChild(t);
-  t.addEventListener('load', () => { t.track.mode = 'showing'; fixCues(t.track); });
+  // o Chrome religa a faixa ao vivo (vazia) quando outra entra: fica desligada
+  t.addEventListener('load', () => { t.track.mode = 'showing'; fixCues(t.track); if (liveTrack) liveTrack.mode = 'disabled'; });
   t.track.mode = 'showing';
   subTrack = t;
 }
 function pickSub(i) {
+  const was = liveSub();
   subSel.value = i;
   store(SUBKEY, i >= 0 ? subs.value[i].lang : '');
-  applySub();
+  // a legenda ao vivo é tirada pelo ffmpeg do vídeo: outra faixa reabre o vídeo
+  if (liveSub() !== null && liveSub() !== was) reopen(); else applySub();
+}
+// ---- legenda ao vivo: as falas que o ffmpeg do vídeo convertido já leu
+// (GET …/subs/live), com tempos a partir do começo dele (`offset`). Uma faixa
+// só, reaproveitada; a cada 3 s entram as falas novas
+let liveTrack = null, liveSeen = 0, liveTimer = null;
+const vttTime = (x) => x.split(':').reduce((a, p) => a * 60 + parseFloat(p), 0);
+function vttCues(text) {
+  const out = [];
+  for (const block of text.split(/\n\s*\n/)) {
+    const lines = block.split('\n');
+    const i = lines.findIndex((l) => l.includes('-->'));
+    if (i < 0) continue;
+    const [a, b] = lines[i].split('-->').map((x) => x.trim().split(' ')[0]);
+    out.push({ start: vttTime(a), end: vttTime(b), text: lines.slice(i + 1).join('\n').trimEnd() });
+  }
+  return out;
+}
+function stopLive() {
+  clearInterval(liveTimer);
+  liveTimer = null;
+  if (liveTrack) { while (liveTrack.cues && liveTrack.cues.length) liveTrack.removeCue(liveTrack.cues[0]); liveTrack.mode = 'disabled'; }
+  liveSeen = 0;
+}
+async function pullLive(s) {
+  try {
+    const r = await fetch(`${base}/subs/live`);
+    if (!r.ok) return;
+    const d = await r.json();
+    // de outro vídeo convertido (antes de pular, ou outra faixa): espera o novo
+    if (d.track !== s.live || Math.abs(d.start - offset) > 0.05 || !liveTimer) return;
+    // só os blocos completos (até a última linha em branco)
+    const all = vttCues(d.vtt.slice(0, d.vtt.lastIndexOf('\n\n') + 1));
+    for (const c of all.slice(liveSeen)) {
+      const cue = new VTTCue(c.start + subDelay.value, c.end + subDelay.value, c.text);
+      if (subPos.value !== 'auto') { cue.snapToLines = false; cue.line = +subPos.value; }
+      liveTrack.addCue(cue);
+    }
+    liveSeen = Math.max(liveSeen, all.length);
+  } catch {}
+}
+function startLive(s) {
+  if (!liveTrack) liveTrack = v.value.addTextTrack('subtitles', 'Legenda', s.lang);
+  liveTrack.mode = 'showing';
+  liveTrack.anubisDelay = subDelay.value;
+  liveTimer = setInterval(() => pullLive(s), 3000);
+  pullLive(s);
 }
 // tamanho e posição valem para todo vídeo; o atraso, só para este
 const SIZEKEY = 'anubis.legenda.tamanho', POSKEY = 'anubis.legenda.posicao', DELAYKEY = `anubis.legenda.atraso.${base}`;
@@ -398,10 +451,17 @@ async function loadSubs() {
     const list = await r.json();
     if (JSON.stringify(list) === JSON.stringify(subs.value)) return;
     const cur = subSel.value >= 0 ? subs.value[subSel.value].label : null;
+    const was = liveSub();
     subs.value = list;
     subSel.value = cur ? list.findIndex((s) => s.label === cur) : -1;
+    // o download terminou: a mesma legenda passa a vir inteira
+    if (was !== null && liveSub() === null && subSel.value >= 0) applySub();
     // primeira vez: liga no idioma escolhido antes
-    if (subSel.value < 0 && wantLang) { subSel.value = list.findIndex((s) => s.lang === wantLang); if (subSel.value >= 0) applySub(); }
+    if (subSel.value < 0 && wantLang) {
+      subSel.value = list.findIndex((s) => s.lang === wantLang);
+      // ao vivo com o vídeo já aberto: reabre pedindo a faixa junto
+      if (subSel.value >= 0) { if (liveSub() !== null && started) reopen(); else applySub(); }
+    }
   } catch {}
 }
 
@@ -676,7 +736,7 @@ onMounted(() => {
   };
   tick();
   const i1 = setInterval(loadSubs, 15000);
-  offs.push(() => { clearInterval(i1); clearTimeout(infoTimer); });
+  offs.push(() => { clearInterval(i1); clearTimeout(infoTimer); stopLive(); });
 });
 
 onBeforeUnmount(() => {
@@ -736,7 +796,7 @@ onBeforeUnmount(() => {
         <h3>Legenda</h3>
         <button :class="{ sel: subSel < 0 }" @click="pickSub(-1)"><span>Desligada</span></button>
         <button v-for="(x, i) in subs" :key="i" :class="{ sel: i === subSel }" @click="pickSub(i)"><span>{{ x.label }}</span></button>
-        <small v-if="!subs.length">Nenhuma legenda ainda. A busca é automática; as que vêm no arquivo aparecem quando o download termina.</small>
+        <small v-if="!subs.length">Nenhuma legenda ainda. A busca é automática.</small>
       </template>
       <template v-else-if="menuPage === 'subadj'">
         <button @click="menuPage = 'subs'"><span>‹ Legendas</span></button>

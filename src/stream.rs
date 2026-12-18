@@ -211,7 +211,24 @@ pub struct Job {
     gave_up: StdMutex<Option<String>>,
     /// arquivo na biblioteca depois do import (o Bazarr grava a legenda ao lado dele)
     library: StdMutex<Option<PathBuf>>,
+    /// legenda embutida tirada do vídeo convertido enquanto baixa
+    live_sub: StdMutex<LiveSub>,
 }
+
+/// As falas de uma legenda embutida que o ffmpeg do `stream.mp4` já leu,
+/// com tempos a partir de `start` (o `-ss` dele, o mesmo do player).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct LiveSub {
+    /// cada `stream.mp4` com legenda recomeça o texto; o de antes para de escrever
+    #[serde(skip)]
+    turn: u64,
+    pub track: usize,
+    pub start: f64,
+    pub vtt: String,
+}
+
+/// Teto do texto ao vivo (um episódio inteiro tem algumas centenas de KB).
+const LIVE_SUB_MAX: usize = 4 << 20;
 
 impl Job {
     fn new(info: JobInfo, handle: Option<Arc<ManagedTorrent>>) -> Arc<Self> {
@@ -229,6 +246,7 @@ impl Job {
             dub_chase: StdMutex::new(None),
             dub_found: StdMutex::new(None),
             library: StdMutex::new(None),
+            live_sub: StdMutex::new(LiveSub::default()),
         })
     }
     pub fn phase(&self) -> (Phase, Option<String>) {
@@ -284,6 +302,27 @@ impl Job {
     }
     fn gave_up(&self) -> Option<String> {
         self.gave_up.lock().unwrap().clone()
+    }
+    /// Começa outra legenda ao vivo (`track` a partir de `start`); devolve a geração.
+    fn start_live_sub(&self, track: usize, start: f64) -> u64 {
+        let mut l = self.live_sub.lock().unwrap();
+        *l = LiveSub { turn: l.turn + 1, track, start, vtt: String::new() };
+        l.turn
+    }
+    /// Acrescenta uma linha (ignorada se outra geração já começou ou se encheu).
+    fn push_live_sub(&self, turn: u64, line: &str) {
+        let mut l = self.live_sub.lock().unwrap();
+        if l.turn == turn && l.vtt.len() < LIVE_SUB_MAX {
+            l.vtt.push_str(line);
+            l.vtt.push('\n');
+        }
+    }
+    /// Arquivo inteiro disponível (biblioteca, ou download terminado).
+    fn complete(&self) -> bool {
+        self.handle().is_none() || self.phase().0 != Phase::Downloading
+    }
+    pub fn live_sub(&self) -> LiveSub {
+        self.live_sub.lock().unwrap().clone()
     }
     fn set_library(&self, file: PathBuf) {
         *self.library.lock().unwrap() = Some(file);
@@ -1193,8 +1232,11 @@ impl Streamer {
     /// Vídeo convertido a partir de `start` s. `audio`: faixa de áudio (0:a:N,
     /// padrão a primeira). `height`: altura escolhida no player (menor que a
     /// do arquivo força a conversão do vídeo; sem escolha, o padrão do modo).
-    pub fn transcode(&self, job: &Job, start: f64, audio: Option<usize>, height: Option<u32>) -> Result<(Child, ChildStdout)> {
+    /// `sub`: legenda embutida (0:s:N) tirada junto enquanto o vídeo baixa
+    /// (`live_sub_args`); com o arquivo completo o player usa a de sempre.
+    pub fn transcode(&self, job: &Arc<Job>, start: f64, audio: Option<usize>, height: Option<u32>, sub: Option<usize>) -> Result<(Child, ChildStdout)> {
         let media = job.media().context("formato do vídeo ainda desconhecido")?;
+        let live = sub.filter(|i| !job.complete() && media.subs.iter().any(|(n, _, _)| n == i));
         let t = &self.transcode;
         let input = self.input(job);
         let source_h = media.height.unwrap_or(u32::MAX);
@@ -1208,7 +1250,9 @@ impl Streamer {
         // leitura, o vídeo é convertido para os dois começarem em `start`
         let encode = media.mode == Mode::Transcode || height.is_some_and(|h| h < source_h) || (dub.is_some() && start > 0.0);
         let max_h = height.map_or(t.max_height, |h| h.min(source_h));
-        let mut args: Vec<String> = vec!["-nostdin".into(), "-hide_banner".into(), "-loglevel".into(), "error".into()];
+        // com a legenda ao vivo o stderr é dela: sem mensagens do ffmpeg
+        let level = if live.is_some() { "quiet" } else { "error" };
+        let mut args: Vec<String> = vec!["-nostdin".into(), "-hide_banner".into(), "-loglevel".into(), level.into()];
         let vaapi = encode && t.encoder == "vaapi";
         if vaapi {
             args.extend(["-vaapi_device".into(), t.device.clone()]);
@@ -1263,6 +1307,9 @@ impl Streamer {
             args.extend(["-c:a", "aac", "-b:a", "192k", "-ac", "2"].map(String::from));
         }
         args.extend(["-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1"].map(String::from));
+        if let Some(i) = live {
+            args.extend(live_sub_args(i));
+        }
         job.touch();
         // stdin fica aberta enquanto o Anubis segura o processo (o vigia do
         // container encerra o ffmpeg quando ela fecha)
@@ -1270,11 +1317,14 @@ impl Streamer {
             .tool(&t.ffmpeg, &args, true)
             .stdin(if t.container.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(if live.is_some() { Stdio::piped() } else { Stdio::inherit() })
             .kill_on_drop(true)
             .spawn()
             .context("iniciando o ffmpeg")?;
         let out = child.stdout.take().context("ffmpeg sem saída")?;
+        if let (Some(i), Some(err)) = (live, child.stderr.take()) {
+            feed_live_sub(job.clone(), err, i, start);
+        }
         Ok((child, out))
     }
 }
@@ -1290,7 +1340,7 @@ impl Streamer {
 
     fn subtitles_of(job: &Job) -> Vec<crate::subs::Sub> {
         use crate::subs::{Sub, SubSource, external};
-        let complete = job.handle().is_none() || job.phase().0 != Phase::Downloading;
+        let complete = job.complete();
         let ready = job.subs_ready.lock().unwrap().clone();
         let usable = |p: &PathBuf| complete || ready.contains(p) || !job.info.subs.contains(p);
         let mut out: Vec<Sub> = external(&job.info.host_file).into_iter().filter(|s| !matches!(&s.source, SubSource::File(p) if !usable(p))).collect();
@@ -1301,14 +1351,16 @@ impl Streamer {
             }
             out.push(folder_sub(p));
         }
-        if complete && let Some(m) = job.media() {
-            out.extend(m.subs.iter().map(|(i, lang, title)| embedded_sub(*i, lang, title)));
+        if let Some(m) = job.media() {
+            out.extend(embedded_subs(&m, complete));
         }
         out.extend(job.library().map(|p| external(&p)).unwrap_or_default());
         out
     }
 
-    /// A legenda `n` em WebVTT, adiantada em `shift` segundos.
+    /// A legenda `n` em WebVTT, adiantada em `shift` segundos. Embutida com o
+    /// vídeo ainda baixando não: o ffmpeg esperaria o arquivo todo (e o cache
+    /// guardaria um pedaço como se fosse a legenda inteira).
     pub async fn subtitle_vtt(&self, job: &Job, n: usize, shift: f64) -> Result<String> {
         use crate::subs::{SubSource, decode, shift_vtt, srt_to_vtt};
         let key = (job.info.kind, job.info.id, n);
@@ -1316,6 +1368,9 @@ impl Streamer {
             return Ok(shift_vtt(&v, shift));
         }
         let sub = self.subtitles(job).into_iter().nth(n).context("legenda não encontrada")?;
+        if sub.live.is_some() {
+            bail!("legenda embutida ainda chegando: use a do vídeo convertido");
+        }
         let vtt = match &sub.source {
             SubSource::File(p) if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("srt")) => srt_to_vtt(&decode(&tokio::fs::read(p).await?)),
             SubSource::File(p) if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("vtt")) => decode(&tokio::fs::read(p).await?),
@@ -1356,12 +1411,38 @@ impl Streamer {
     }
 }
 
+/// As embutidas da sonda; baixando, vêm ao vivo pelo vídeo convertido.
+fn embedded_subs(m: &MediaInfo, complete: bool) -> Vec<crate::subs::Sub> {
+    let live = |i: usize| (!complete).then_some(i);
+    m.subs.iter().map(|(i, lang, title)| crate::subs::Sub { live: live(*i), ..embedded_sub(*i, lang, title) }).collect()
+}
+
+/// Segunda saída do ffmpeg do `stream.mp4`: a legenda embutida `i` em
+/// WebVTT no stderr, fala por fala (`-flush_packets 1`; sem ele o texto só
+/// sai no fim), com tempos a partir do `-ss` — os mesmos do player.
+fn live_sub_args(i: usize) -> Vec<String> {
+    ["-map".into(), format!("0:s:{i}"), "-c:s".into(), "webvtt".into(), "-flush_packets".into(), "1".into(), "-f".into(), "webvtt".into(), "pipe:2".into()].into()
+}
+
+/// Lê o stderr do ffmpeg (a legenda ao vivo) até o fim; o que não couber
+/// é descartado, sem fechar o cano (o ffmpeg do vídeo morreria junto).
+fn feed_live_sub(job: Arc<Job>, err: tokio::process::ChildStderr, track: usize, start: f64) {
+    use tokio::io::AsyncBufReadExt;
+    let turn = job.start_live_sub(track, start);
+    tokio::spawn(async move {
+        let mut lines = tokio::io::BufReader::new(err).lines();
+        while let Ok(Some(l)) = lines.next_line().await {
+            job.push_live_sub(turn, &l);
+        }
+    });
+}
+
 /// Legenda de uma pasta Subs/ do torrent: o idioma vem do nome sem o número
 /// da frente ("2_Portuguese.srt").
 fn folder_sub(p: &Path) -> crate::subs::Sub {
     let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
     let (label, lang) = crate::subs::language(stem.trim_start_matches(|c: char| c.is_ascii_digit() || c == '_' || c == '.' || c == ' '));
-    crate::subs::Sub { label, lang, source: crate::subs::SubSource::File(p.to_path_buf()) }
+    crate::subs::Sub { label, lang, source: crate::subs::SubSource::File(p.to_path_buf()), live: None }
 }
 
 /// Faixa de legenda embutida `i` (tag de idioma e título do ffprobe) → rótulo
@@ -1379,7 +1460,7 @@ fn embedded_sub(i: usize, lang: &str, title: &str) -> crate::subs::Sub {
     } else if !title.is_empty() && !t.contains("portug") && !t.contains("english") {
         label = format!("{label} — {title}");
     }
-    crate::subs::Sub { label: format!("{label} (embutida)"), lang: code, source: crate::subs::SubSource::Embedded(i) }
+    crate::subs::Sub { label: format!("{label} (embutida)"), lang: code, source: crate::subs::SubSource::Embedded(i), live: None }
 }
 
 /// Decide, pelo que o ffprobe viu, como o navegador vai tocar.
@@ -3480,6 +3561,38 @@ mod tests {
         assert_eq!(Streamer::subtitles_of(&same).len(), 1);
         let _ = std::fs::remove_dir_all(&dl);
         let _ = std::fs::remove_dir_all(&lib);
+    }
+
+    #[test]
+    fn embedded_subtitles_come_live_while_downloading() {
+        let m = MediaInfo { duration: None, video: None, audio: None, mode: Mode::Remux, height: None, audios: vec![], subs: vec![(0, "eng".into(), String::new()), (5, "por".into(), "Brazil".into())], probe_failed: false };
+        // baixando: já na lista, marcadas para vir pelo vídeo convertido
+        let live: Vec<Option<usize>> = embedded_subs(&m, false).iter().map(|s| s.live).collect();
+        assert_eq!(live, [Some(0), Some(5)]);
+        assert_eq!(embedded_subs(&m, false)[1].lang, "pt-BR");
+        // completo: as de sempre (o JSON não leva `live`)
+        let done = embedded_subs(&m, true);
+        assert!(done.iter().all(|s| s.live.is_none()));
+        assert!(!serde_json::to_string(&done).unwrap().contains("live"));
+        assert_eq!(serde_json::to_value(&embedded_subs(&m, false)[1]).unwrap()["live"], 5);
+        // a segunda saída do ffmpeg: a faixa pedida, em WebVTT, fala por fala, no stderr
+        assert_eq!(live_sub_args(5).join(" "), "-map 0:s:5 -c:s webvtt -flush_packets 1 -f webvtt pipe:2");
+    }
+
+    #[test]
+    fn live_subtitle_restarts_with_each_converted_stream() {
+        let job = test_job(PathBuf::from("/x/v.mkv"), vec![]);
+        let first = job.start_live_sub(5, 600.0);
+        job.push_live_sub(first, "WEBVTT");
+        job.push_live_sub(first, "00:01.230 --> 00:02.430");
+        assert_eq!(job.live_sub().vtt, "WEBVTT\n00:01.230 --> 00:02.430\n");
+        // o player pulou: outro ffmpeg, outro começo; o antigo não escreve mais
+        let second = job.start_live_sub(5, 900.0);
+        job.push_live_sub(first, "00:03.000 --> 00:04.000");
+        job.push_live_sub(second, "WEBVTT");
+        let l = job.live_sub();
+        assert_eq!((l.track, l.start, l.vtt.as_str()), (5, 900.0, "WEBVTT\n"));
+        assert_eq!(serde_json::to_value(&l).unwrap(), json!({ "track": 5, "start": 900.0, "vtt": "WEBVTT\n" }));
     }
 
     #[test]

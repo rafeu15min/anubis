@@ -16,6 +16,10 @@ pub struct Sub {
     pub lang: String,
     #[serde(skip)]
     pub source: SubSource,
+    /// embutida (0:s:N) enquanto o vídeo baixa: as falas chegam junto com o
+    /// vídeo convertido (`stream.mp4?s=N`, ver `Streamer::transcode`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -48,7 +52,7 @@ pub fn external(video: &Path) -> Vec<Sub> {
             continue;
         };
         let (label, lang) = language(tag);
-        out.push(Sub { label, lang, source: SubSource::File(p) });
+        out.push(Sub { label, lang, source: SubSource::File(p), live: None });
     }
     out
 }

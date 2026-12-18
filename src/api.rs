@@ -16,6 +16,7 @@
 //! GET  /icones.woff2           — ícones das páginas
 //! GET  /assets/{arquivo}         — o front-end (web/app, Vue), embutido
 //! GET  /watch/{kind}/{id}       — player
+//! GET  /watch/{kind}/{id}/subs/live — falas da legenda embutida que o vídeo convertido já trouxe (`stream.mp4?s=N`)
 //! GET  /watch/{kind}/{id}/video — o vídeo (aceita Range; toca enquanto baixa)
 //! GET  /watch/{kind}/{id}/info  — andamento do download, trechos já baixados e formato
 //! GET  /watch/{kind}/{id}/lighter — versões mais leves (o download não acompanha o vídeo)
@@ -124,6 +125,7 @@ pub fn router(state: AppState) -> Router {
         .route("/watch/{kind}/{id}/progress", get(get_progress).post(post_progress))
         .route("/watch/{kind}/{id}/candidates", get(watch_candidates))
         .route("/watch/{kind}/{id}/subs", get(subs_list))
+        .route("/watch/{kind}/{id}/subs/live", get(sub_live))
         .route("/watch/{kind}/{id}/subs/{n}", get(sub_vtt))
         .route("/watch/{kind}/{id}/subs/{n}/raw", get(sub_raw))
         .route("/series/{tvdb}/episodes", get(episodes))
@@ -490,6 +492,8 @@ struct StartAt {
     a: Option<usize>,
     /// altura máxima do vídeo (qualidade escolhida no player)
     h: Option<u32>,
+    /// legenda embutida (0:s:N) tirada junto enquanto o vídeo baixa
+    s: Option<usize>,
 }
 
 /// O vídeo convertido na hora, a partir de `t` segundos (o player pula
@@ -501,7 +505,7 @@ async fn converted(State(s): State<AppState>, Path((kind, id)): Path<(Kind, i64)
         Err(r) => return r,
     };
     let Some(streamer) = s.orch.streamer.as_ref() else { return error(StatusCode::NOT_FOUND, "assistir agora desligado") };
-    let (child, out) = match streamer.transcode(&job, q.t.max(0.0), q.a, q.h) {
+    let (child, out) = match streamer.transcode(&job, q.t.max(0.0), q.a, q.h, q.s) {
         Ok(x) => x,
         Err(e) => return error(StatusCode::BAD_GATEWAY, format!("{e:#}")),
     };
@@ -551,6 +555,15 @@ async fn sub_vtt(State(s): State<AppState>, Path((kind, id, n)): Path<(Kind, i64
     match streamer.subtitle_vtt(&job, n, q.shift).await {
         Ok(vtt) => ([("content-type", "text/vtt; charset=utf-8")], vtt).into_response(),
         Err(e) => error(StatusCode::BAD_GATEWAY, format!("{e:#}")),
+    }
+}
+
+/// As falas da legenda embutida que o vídeo convertido já trouxe (`track`,
+/// tempos a partir de `start`).
+async fn sub_live(State(s): State<AppState>, Path((kind, id)): Path<(Kind, i64)>) -> Response {
+    match job_of(&s, kind, id).await {
+        Ok(job) => ([("cache-control", "no-store")], Json(job.live_sub())).into_response(),
+        Err(r) => r,
     }
 }
 

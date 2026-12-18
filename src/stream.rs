@@ -142,6 +142,10 @@ pub struct JobInfo {
     /// para um reinício não repetir importação, busca e espera
     #[serde(default, skip_serializing_if = "Option::is_none")]
     failure: Option<String>,
+    /// versão de fora do perfil (nenhuma dentro achou fontes): depois do
+    /// import, pede ao Radarr/Sonarr uma busca para trocar por uma do perfil
+    #[serde(default)]
+    below_profile: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -508,6 +512,90 @@ fn sort_candidates(list: &mut [Candidate]) {
             std::cmp::Reverse(c.seeders),
         )
     });
+}
+
+/// O que o "assistir" tenta, em ordem: a versão escolhida na página; sem
+/// escolha, as aprovadas; sem aprovada, as melhores fora do perfil
+/// (`below_profile`). Vazio = a página oferece a lista.
+fn picks_for(list: &[Candidate], guid: Option<&str>, minutes: Option<u64>) -> Vec<Candidate> {
+    if let Some(g) = guid {
+        return list.iter().filter(|c| c.guid == g).take(1).cloned().collect();
+    }
+    let approved: Vec<Candidate> = list.iter().filter(|c| !c.rejected).cloned().collect();
+    if approved.is_empty() { below_profile(list, minutes) } else { approved }
+}
+
+/// Versão sem dublagem pode dar lugar à próxima da fila (dentro ou fora do
+/// perfil) se faltar português; no máximo MAX_SUB_SWITCHES trocas.
+fn may_switch(pick: &Candidate, left: usize, switches: usize) -> bool {
+    !pick.portuguese() && left > 0 && switches < MAX_SUB_SWITCHES
+}
+
+/// Resolução mínima de uma versão fora do perfil
+const MIN_HEIGHT: u32 = 480;
+
+/// Fora do perfil, as que passam do piso (áudio/vídeo de gravação de cinema
+/// e afins pelo `dubrank::bad_audio`, menos de 480p, sem fontes), na ordem:
+/// 4K/Remux por último (pesados para tocar baixando); maior resolução (sem
+/// saber, depois das conhecidas e pelo tamanho); português e indício de
+/// legenda PT só desempatam; depois avulso, toca no navegador e fontes.
+fn below_profile(list: &[Candidate], minutes: Option<u64>) -> Vec<Candidate> {
+    let mut out: Vec<(Option<u32>, Candidate)> = list
+        .iter()
+        .filter(|c| c.rejected && c.seeders > 0 && !crate::dubrank::bad_audio(&c.quality, &c.title))
+        .map(|c| (video_height(c, minutes), c.clone()))
+        .filter(|(h, _)| h.is_none_or(|h| h >= MIN_HEIGHT))
+        .collect();
+    out.sort_by_key(|(h, c)| {
+        (
+            heavy(c, *h),
+            h.is_none(),
+            std::cmp::Reverse(h.map_or(c.size, u64::from)),
+            !c.portuguese(),
+            !c.portuguese_subs_hint(),
+            c.pack,
+            std::cmp::Reverse(c.playable),
+            c.seeders < ENOUGH_SEEDERS,
+            std::cmp::Reverse(c.seeders),
+        )
+    });
+    out.into_iter().map(|(_, c)| c).collect()
+}
+
+/// 4K, Remux ou disco: muito pesado para tocar enquanto baixa.
+fn heavy(c: &Candidate, height: Option<u32>) -> bool {
+    let q = c.quality.to_lowercase();
+    height.is_some_and(|h| h >= 2160) || ["remux", "br-disk", "raw-hd"].iter().any(|k| q.contains(k))
+}
+
+/// Altura do vídeo: a que o Radarr/Sonarr leram; sem ela, a do nome; sem as
+/// duas, estimada pela taxa média (tamanho ÷ duração), nunca num pacote
+/// (o tamanho é de vários episódios). None = não dá para saber.
+fn video_height(c: &Candidate, minutes: Option<u64>) -> Option<u32> {
+    let parsed = c.raw["quality"]["quality"]["resolution"].as_u64().filter(|r| *r > 0).map(|r| r as u32);
+    parsed.or_else(|| height_in_title(&c.title)).or_else(|| (!c.pack).then(|| height_by_rate(c.size, minutes?)).flatten())
+}
+
+fn height_in_title(title: &str) -> Option<u32> {
+    const NAMES: [(&str, u32); 9] = [("2160p", 2160), ("4k", 2160), ("uhd", 2160), ("1080p", 1080), ("1080i", 1080), ("720p", 720), ("576p", 576), ("480p", 480), ("360p", 360)];
+    let tokens: HashSet<String> = title_tokens(title).collect();
+    NAMES.iter().find(|(n, _)| tokens.contains(*n)).map(|(_, h)| *h)
+}
+
+/// Taxa média (vídeo + áudio) típica de cada altura num WEB/Bluray em
+/// H.264: 1080p ≥ 4 Mb/s, 720p ≥ 1,8, 480p ≥ 0,8 (estimativa grosseira:
+/// só decide quem não diz a resolução).
+fn height_by_rate(size: u64, minutes: u64) -> Option<u32> {
+    if size == 0 || minutes == 0 {
+        return None;
+    }
+    let mbps = size as f64 * 8.0 / (minutes as f64 * 60.0) / 1e6;
+    Some(match mbps {
+        r if r >= 4.0 => 1080,
+        r if r >= 1.8 => 720,
+        r if r >= 0.8 => 480,
+        _ => 360,
+    })
 }
 
 /// Palavras do nome de uma versão, minúsculas, com o hífen dentro
@@ -1478,6 +1566,7 @@ impl Orchestrator {
                     remonitor: vec![],
                     foreign_audio: false,
                     failure: None,
+                    below_profile: false,
                 },
                 None,
             );
@@ -1488,11 +1577,12 @@ impl Orchestrator {
         }
 
         // a versão escolhida na página tem o tempo todo; sem escolha, a que não
-        // acha ninguém em TRY_TIMEOUT dá lugar à próxima aprovada
-        let picks: Vec<Candidate> = match guid {
-            Some(g) => target.candidates.iter().filter(|c| c.guid == g).take(1).cloned().collect(),
-            None => target.candidates.iter().filter(|c| !c.rejected).cloned().collect(),
-        };
+        // acha ninguém em TRY_TIMEOUT dá lugar à próxima aprovada (ou, sem
+        // nenhuma no perfil, à próxima melhor fora dele)
+        let picks = picks_for(&target.candidates, guid, target.minutes);
+        if let Some(p) = picks.first().filter(|p| p.rejected) {
+            info!("{}: nenhuma versão no perfil; indo na melhor fora dele: {} ({})", target.title, p.title, p.reasons.join("; "));
+        }
         if picks.is_empty() {
             return Ok(Started::NoApproved(target.candidates.into_iter().take(10).collect(), vec![]));
         }
@@ -1552,7 +1642,7 @@ impl Orchestrator {
             // a última que sobrou tem o tempo todo: português mesmo que demore (um
             // torrent pouco semeado pode levar mais de 40 s para achar alguém)
             let this_try = if queue.is_empty() { left } else { per_try.min(left) };
-            let started = self.start_torrent(kind, id, target.clone(), pick.title.clone(), source, folder, true, replaces.clone(), vec![], this_try, !pick.portuguese()).await;
+            let started = self.start_torrent(kind, id, target.clone(), pick.title.clone(), source, folder, true, replaces.clone(), vec![], this_try, !pick.portuguese(), pick.rejected).await;
             if let Err(e) = &started
                 && e.root_cause().is::<tokio::time::error::Elapsed>()
             {
@@ -1563,7 +1653,7 @@ impl Orchestrator {
             }
             // sem dublagem: confirmado que não há português (legenda nem
             // dublagem avulsa) e havendo outra aprovada, troca de versão
-            let can_switch = matches!(started, Ok(Started::Ready)) && !pick.portuguese() && !queue.is_empty() && switches < MAX_SUB_SWITCHES;
+            let can_switch = matches!(started, Ok(Started::Ready)) && may_switch(&pick, queue.len(), switches);
             if !can_switch || !self.drop_if_no_portuguese(kind, id).await {
                 return started;
             }
@@ -1650,7 +1740,7 @@ impl Orchestrator {
         // PT (Bazarr) antes de dar por pronto. Não troca de versão: cancelar
         // apagaria o download que a pessoa pediu pelo "Baixar"
         let foreign = queue_foreign_audio(item);
-        self.start_torrent(kind, id, target, t.name, source, folder, false, None, remonitor, ADD_TIMEOUT, foreign).await.map(Some)
+        self.start_torrent(kind, id, target, t.name, source, folder, false, None, remonitor, ADD_TIMEOUT, foreign, false).await.map(Some)
     }
 
     /// "Assistir" de uma versão sem dublagem: confirmado que ela não tem
@@ -1690,6 +1780,7 @@ impl Orchestrator {
         remonitor: Vec<i64>,
         wait: Duration,
         foreign_audio: bool,
+        below_profile: bool,
     ) -> Result<Started> {
         let streamer = self.streamer()?.clone();
         let job_folder = folder.clone();
@@ -1741,6 +1832,7 @@ impl Orchestrator {
                 remonitor,
                 foreign_audio,
                 failure: None,
+                below_profile,
             },
             Some(handle.clone()),
         );
@@ -2115,6 +2207,21 @@ impl Orchestrator {
         }
     }
 
+    /// Pede ao Radarr/Sonarr uma busca do item (o import religou o
+    /// monitoramento): versão do perfil achada troca a de fora dele, pela
+    /// regra de troca deles; sem achar, o RSS segue de olho.
+    async fn search_upgrade(&self, info: &JobInfo) {
+        let sent = match info.kind {
+            Kind::Movie => self.radarr.as_ref().map(|a| (a, json!({ "name": "MoviesSearch", "movieIds": [info.arr_id] }))),
+            _ => self.sonarr.as_ref().map(|a| (a, json!({ "name": "EpisodeSearch", "episodeIds": [info.arr_id] }))),
+        };
+        let Some((arr, cmd)) = sent else { return };
+        match arr.command(cmd).await {
+            Ok(()) => info!("{}: versão de fora do perfil na biblioteca; busca de uma do perfil pedida", info.title),
+            Err(e) => warn!("{}: busca de uma versão do perfil: {e:#}", info.title),
+        }
+    }
+
     /// O arquivo atual do item no Radarr (movieFile) ou no Sonarr (episodefile).
     async fn library_file(&self, kind: Kind, arr_id: i64) -> Result<Value> {
         if kind == Kind::Movie {
@@ -2207,13 +2314,14 @@ impl Orchestrator {
         let movie = self.ensure_movie(tmdb).await?;
         let movie_id = movie["id"].as_i64().context("filme sem id")?;
         let title = movie["title"].as_str().unwrap_or_default().to_owned();
+        let minutes = movie["runtime"].as_u64().filter(|m| *m > 0);
         if movie["hasFile"].as_bool() == Some(true) {
             let library = Some(Library::from(&movie["movieFile"])?);
-            return Ok(Target { title, arr_id: movie_id, series_id: None, episode: None, next: None, library, candidates: vec![] });
+            return Ok(Target { title, minutes, arr_id: movie_id, series_id: None, episode: None, next: None, library, candidates: vec![] });
         }
         let mut candidates = if search { self.movie_releases(&movie, false).await? } else { vec![] };
         original_or_portuguese(&mut candidates, original_language(&movie));
-        Ok(Target { title, arr_id: movie_id, series_id: None, episode: None, next: None, library: None, candidates })
+        Ok(Target { title, minutes, arr_id: movie_id, series_id: None, episode: None, next: None, library: None, candidates })
     }
 
     /// As versões de um filme pelo Radarr e, em último caso (nenhuma
@@ -2266,6 +2374,7 @@ impl Orchestrator {
         let (s, e) = (ep["seasonNumber"].as_i64().unwrap_or(0), ep["episodeNumber"].as_i64().unwrap_or(0));
         let series = sonarr.series_by_id(series_id).await?;
         let code = format!("S{s:02}E{e:02}");
+        let minutes = ep["runtime"].as_u64().or(series["runtime"].as_u64()).filter(|m| *m > 0);
         let title = match ep["title"].as_str() {
             Some(t) if !t.is_empty() && t != "TBA" => format!("{} — {code} · {t}", series["title"].as_str().unwrap_or_default()),
             _ => format!("{} — {code}", series["title"].as_str().unwrap_or_default()),
@@ -2288,16 +2397,16 @@ impl Orchestrator {
         if ep["hasFile"].as_bool() == Some(true) {
             let f = sonarr.episode_file(ep["episodeFileId"].as_i64().unwrap_or(0)).await?;
             let library = Some(Library::from(&f)?);
-            return Ok(Target { title, arr_id: episode_id, series_id: Some(series_id), episode: Some((s, e)), next, library, candidates: vec![] });
+            return Ok(Target { title, minutes, arr_id: episode_id, series_id: Some(series_id), episode: Some((s, e)), next, library, candidates: vec![] });
         }
         if !search {
-            return Ok(Target { title, arr_id: episode_id, series_id: Some(series_id), episode: Some((s, e)), next, library: None, candidates: vec![] });
+            return Ok(Target { title, minutes, arr_id: episode_id, series_id: Some(series_id), episode: Some((s, e)), next, library: None, candidates: vec![] });
         }
         // com o Prowlarr: busca direta, rápida e com o nome em português
         if let Some(p) = &self.prowlarr {
             let mut list = candidates(self.prowlarr_episode(p, &series, episode_id, s, e, false).await?.0);
             original_or_portuguese(&mut list, original_language(&series));
-            return Ok(Target { title, arr_id: episode_id, series_id: Some(series_id), episode: Some((s, e)), next, library: None, candidates: list });
+            return Ok(Target { title, minutes, arr_id: episode_id, series_id: Some(series_id), episode: Some((s, e)), next, library: None, candidates: list });
         }
         // versões do episódio; sem nenhuma aprovada, também a busca da
         // temporada — que traz pacotes e episódios avulsos que a busca do
@@ -2310,7 +2419,7 @@ impl Orchestrator {
             sort_candidates(&mut list);
         }
         original_or_portuguese(&mut list, original_language(&series));
-        Ok(Target { title, arr_id: episode_id, series_id: Some(series_id), episode: Some((s, e)), next, library: None, candidates: list })
+        Ok(Target { title, minutes, arr_id: episode_id, series_id: Some(series_id), episode: Some((s, e)), next, library: None, candidates: list })
     }
 
     /// As versões de um episódio pelo Prowlarr: o episódio e a temporada com o
@@ -2593,6 +2702,8 @@ impl Orchestrator {
 #[derive(Clone)]
 struct Target {
     title: String,
+    /// duração (min) do Radarr/Sonarr: estima a resolução pelo tamanho
+    minutes: Option<u64>,
     arr_id: i64,
     series_id: Option<i64>,
     episode: Option<(i64, i64)>,
@@ -2709,10 +2820,21 @@ async fn finish(orch: Arc<Orchestrator>, job: Arc<Job>) {
             s.save().await;
         }
         info!("{}: na biblioteca", job.info.title);
+        if wants_upgrade(&job.info) {
+            orch.search_upgrade(&job.info).await;
+        }
     }
     if let Err(e) = hand_off(&orch, &job, &h).await {
         warn!("{}: {e:#}", job.info.title);
     }
+}
+
+/// Entrou uma versão de fora do perfil sem português: vale buscar uma do
+/// perfil para trocar. Com português não: a troca por qualidade poderia
+/// levar a dublagem embora (o Radarr/Sonarr troca por qualidade melhor
+/// mesmo com nota de idioma menor).
+fn wants_upgrade(info: &JobInfo) -> bool {
+    info.below_profile && info.foreign_audio
 }
 
 /// Verdade quando já há legenda em português para este pedido, sem rede:
@@ -3283,6 +3405,7 @@ mod tests {
             remonitor: vec![],
             foreign_audio: true,
             failure: None,
+            below_profile: false,
         };
         Job::new(info, None)
     }
@@ -3621,6 +3744,111 @@ mod tests {
         // PGS em português não entra em `subs` (só TEXT_CODECS): não conta
         let pgs = json!({ "streams": [{ "codec_type": "subtitle", "codec_name": "hdmv_pgs_subtitle", "tags": { "language": "por" } }] });
         assert_eq!(embedded_portuguese(Some(&classify(&pgs, "f.mkv"))), PtSub::No);
+    }
+
+    /// Versão fora (ou dentro) do perfil para os testes do "assistir".
+    fn below(title: &str, quality: &str, resolution: u64, size_mb: u64, seeds: i64, langs: &[&str], rejected: bool) -> Value {
+        let why: Vec<String> = if rejected { vec![format!("Qualidade {quality} fora do perfil")] } else { vec![] };
+        json!({ "protocol": "torrent", "guid": title, "title": title, "size": size_mb << 20, "seeders": seeds, "rejected": rejected, "rejections": why,
+                "languages": langs.iter().map(|l| json!({ "name": l })).collect::<Vec<_>>(),
+                "quality": { "quality": { "name": quality, "resolution": resolution } }, "releaseWeight": 0 })
+    }
+
+    fn titles(list: &[Candidate]) -> Vec<&str> {
+        list.iter().map(|c| c.title.as_str()).collect()
+    }
+
+    #[test]
+    fn approved_or_chosen_never_fall_back() {
+        let list = candidates(vec![below("A.1080p.WEB.x264", "WEBDL-1080p", 1080, 2000, 20, &["English"], false), below("B.2160p.WEB.x264", "WEBDL-2160p", 2160, 9000, 90, &["English"], true)]);
+        // 1. com aprovada, o fallback não entra
+        assert_eq!(titles(&picks_for(&list, None, Some(45))), ["A.1080p.WEB.x264"]);
+        // 2. com escolha na página, só ela
+        assert_eq!(titles(&picks_for(&list, Some("B.2160p.WEB.x264"), Some(45))), ["B.2160p.WEB.x264"]);
+    }
+
+    #[test]
+    fn without_approved_takes_the_best_resolution_with_portuguese_only_as_a_tie_break() {
+        let list = candidates(vec![
+            below("Show.S01E01.720p.WEB.x264-PTBR", "WEBDL-720p", 720, 900, 30, &["Portuguese (Brazil)"], true),
+            below("Show.S01E01.1080p.WEB.x264-EN", "WEBDL-1080p", 1080, 2000, 8, &["English"], true),
+            below("Show.S01E01.1080p.WEB.x264-DUB", "WEBDL-1080p", 1080, 2100, 6, &["Portuguese (Brazil)"], true),
+        ]);
+        // 3. resolução primeiro; na mesma, o português vence mesmo com menos fontes
+        assert_eq!(titles(&picks_for(&list, None, Some(45))), ["Show.S01E01.1080p.WEB.x264-DUB", "Show.S01E01.1080p.WEB.x264-EN", "Show.S01E01.720p.WEB.x264-PTBR"]);
+    }
+
+    #[test]
+    fn floor_drops_cinema_recordings_low_resolution_and_tiny_unknowns() {
+        let list = candidates(vec![
+            below("Filme.2026.HDCAM.x264", "CAM", 0, 1500, 500, &["English"], true),
+            below("Filme.2026.1080p.WEB.x264.AAC.MONO", "WEBDL-1080p", 1080, 1500, 50, &["English"], true),
+            below("Filme.2026.1080p.WEB.x264.AAC.64kbps", "WEBDL-1080p", 1080, 1500, 50, &["English"], true),
+            below("Filme.2026.360p.x264", "SDTV", 360, 300, 50, &["English"], true),
+            below("Show.S01E01.AAC.MP4-Mobile", "Unknown", 0, 166, 1, &["English"], true),
+            below("Show.S01E01.XviD-AFG", "Unknown", 0, 488, 5, &["English"], true),
+            below("Show.S01E01.A.Bunch.of.Smart.Orphans", "Unknown", 0, 2232, 6, &["English"], true),
+        ]);
+        // 4. fora: gravação de cinema, mono, áudio < 96 kbps, < 480p e o Unknown
+        // pequeno demais para 50 min; os Unknown viram 1080p e 480p pela taxa
+        assert_eq!(titles(&below_profile(&list, Some(50))), ["Show.S01E01.A.Bunch.of.Smart.Orphans", "Show.S01E01.XviD-AFG"]);
+        assert_eq!(video_height(&list.iter().find(|c| c.title.contains("Orphans")).unwrap().clone(), Some(50)), Some(1080));
+        // sem duração não dá para estimar: entram, depois das conhecidas, pelo tamanho
+        let mut more = vec![below("Show.S01E01.720p.HDTV.x264", "HDTV-720p", 720, 700, 9, &["English"], true)];
+        more.extend(list.iter().map(|c| c.raw.clone()));
+        let order = below_profile(&candidates(more), None);
+        assert_eq!(titles(&order), ["Show.S01E01.720p.HDTV.x264", "Show.S01E01.A.Bunch.of.Smart.Orphans", "Show.S01E01.XviD-AFG", "Show.S01E01.AAC.MP4-Mobile"]);
+    }
+
+    #[test]
+    fn heavy_versions_come_last_and_nothing_above_the_floor_opens_the_list() {
+        let list = candidates(vec![
+            below("Filme.2026.2160p.WEB.x265", "WEBDL-2160p", 2160, 15000, 300, &["English"], true),
+            below("Filme.2026.1080p.Remux.AVC", "Remux-1080p", 1080, 30000, 200, &["English"], true),
+            below("Filme.2026.720p.WEB.x264", "WEBDL-720p", 720, 1200, 15, &["English"], true),
+        ]);
+        // 5. 4K e Remux por último
+        assert_eq!(titles(&picks_for(&list, None, Some(120))), ["Filme.2026.720p.WEB.x264", "Filme.2026.2160p.WEB.x265", "Filme.2026.1080p.Remux.AVC"]);
+        // 6. tudo abaixo do piso: lista vazia, a página oferece as versões
+        let bad = candidates(vec![below("Filme.2026.TS.x264", "TELESYNC", 0, 1500, 900, &["English"], true), below("Filme.2026.360p", "SDTV", 360, 200, 9, &["English"], true)]);
+        assert!(picks_for(&bad, None, Some(120)).is_empty());
+    }
+
+    #[test]
+    fn fallback_versions_switch_when_portuguese_is_missing_and_dead_ones_give_way() {
+        let list = candidates(vec![
+            below("Show.S01E01.1080p.WEB.x264-A", "WEBDL-1080p", 1080, 2000, 9, &["English"], true),
+            below("Show.S01E01.1080p.WEB.x264-B", "WEBDL-1080p", 1080, 2000, 7, &["English"], true),
+            below("Show.S01E01.720p.WEB.x264-C", "WEBDL-720p", 720, 900, 7, &["Portuguese (Brazil)"], true),
+        ]);
+        let picks = picks_for(&list, None, Some(45));
+        // 7. a catraca de português troca entre as de fora do perfil também
+        assert!(may_switch(&picks[0], picks.len() - 1, 0));
+        assert!(!may_switch(&picks[0], 0, 0));
+        assert!(!may_switch(&picks[0], 2, MAX_SUB_SWITCHES));
+        assert!(!may_switch(&picks[2], 1, 0));
+        // 8. todas viram fila: a primeira sem fontes dá lugar à seguinte (o laço do `watch`)
+        assert_eq!(picks.len(), 3);
+    }
+
+    #[test]
+    fn download_and_dub_search_keep_their_rules() {
+        // 9. "Baixar" e busca de dublagem não usam o fallback: `candidates`
+        // segue com as recusadas atrás e nenhuma vira aprovada
+        let list = candidates(vec![below("X.1080p.WEB.x264", "WEBDL-1080p", 1080, 2000, 9, &["English"], true), below("Y.720p.WEB.x264", "WEBDL-720p", 720, 900, 9, &["English"], false)]);
+        assert_eq!(titles(&list), ["Y.720p.WEB.x264", "X.1080p.WEB.x264"]);
+        assert_eq!(list.iter().filter(|c| !c.rejected).count(), 1);
+        // depois do import, só a versão de fora do perfil sem português pede a busca
+        let mut info = test_job(PathBuf::from("/x/v.mkv"), vec![]).info.clone();
+        assert!(!wants_upgrade(&info));
+        info.below_profile = true;
+        assert!(wants_upgrade(&info));
+        info.foreign_audio = false;
+        assert!(!wants_upgrade(&info));
+        // pedidos.json antigo (sem o campo) continua sendo lido
+        let mut old = serde_json::to_value(&info).unwrap();
+        old.as_object_mut().unwrap().remove("below_profile");
+        assert!(!serde_json::from_value::<JobInfo>(old).unwrap().below_profile);
     }
 
     #[test]

@@ -205,6 +205,8 @@ pub struct Job {
     dub_found: StdMutex<Option<bool>>,
     /// motivo da falha definitiva (vai para `pedidos.json`, ver `give_up`)
     gave_up: StdMutex<Option<String>>,
+    /// arquivo na biblioteca depois do import (o Bazarr grava a legenda ao lado dele)
+    library: StdMutex<Option<PathBuf>>,
 }
 
 impl Job {
@@ -222,6 +224,7 @@ impl Job {
             jellyfin: StdMutex::new(None),
             dub_chase: StdMutex::new(None),
             dub_found: StdMutex::new(None),
+            library: StdMutex::new(None),
         })
     }
     pub fn phase(&self) -> (Phase, Option<String>) {
@@ -277,6 +280,13 @@ impl Job {
     }
     fn gave_up(&self) -> Option<String> {
         self.gave_up.lock().unwrap().clone()
+    }
+    fn set_library(&self, file: PathBuf) {
+        *self.library.lock().unwrap() = Some(file);
+    }
+    /// O arquivo da biblioteca, se for outro que não o que toca.
+    fn library(&self) -> Option<PathBuf> {
+        self.library.lock().unwrap().clone().filter(|p| *p != self.info.host_file)
     }
 }
 
@@ -1183,8 +1193,14 @@ impl Streamer {
 
 impl Streamer {
     /// Legendas disponíveis: arquivos ao lado do vídeo e, com o arquivo
-    /// completo, as embutidas (extraí-las lê o vídeo inteiro).
+    /// completo, as embutidas (extraí-las lê o vídeo inteiro); por último, as
+    /// ao lado do arquivo da biblioteca (Bazarr), no fim para não mudar a
+    /// posição das outras.
     pub fn subtitles(&self, job: &Job) -> Vec<crate::subs::Sub> {
+        Self::subtitles_of(job)
+    }
+
+    fn subtitles_of(job: &Job) -> Vec<crate::subs::Sub> {
         use crate::subs::{Sub, SubSource, external};
         let complete = job.handle().is_none() || job.phase().0 != Phase::Downloading;
         let ready = job.subs_ready.lock().unwrap().clone();
@@ -1200,6 +1216,7 @@ impl Streamer {
         if complete && let Some(m) = job.media() {
             out.extend(m.subs.iter().map(|(i, lang, title)| embedded_sub(*i, lang, title)));
         }
+        out.extend(job.library().map(|p| external(&p)).unwrap_or_default());
         out
     }
 
@@ -2123,6 +2140,10 @@ impl Orchestrator {
     async fn ensure_portuguese_subtitle(&self, job: &Arc<Job>) -> Result<()> {
         self.streamer()?.probe(job);
         let library = self.library_host_file(&job.info).await.inspect_err(|e| warn!("{}: arquivo da biblioteca não achado ({e:#}); confiro só o download", job.info.title)).ok();
+        // o player passa a listar as legendas de lá também
+        if let Some(p) = &library {
+            job.set_library(p.clone());
+        }
         wait_media(job).await;
         if has_portuguese_subtitle(job, library.as_deref()) {
             return Ok(());
@@ -3310,6 +3331,30 @@ mod tests {
         std::fs::create_dir_all(&subs).unwrap();
         std::fs::write(subs.join("2_Portuguese.srt"), b"").unwrap();
         assert!(has_portuguese_subtitle(&test_job(dl.join("Show.S03E01.mkv"), vec![subs.join("2_Portuguese.srt")]), None));
+        let _ = std::fs::remove_dir_all(&dl);
+        let _ = std::fs::remove_dir_all(&lib);
+    }
+
+    #[test]
+    fn player_lists_the_subtitle_beside_the_library_file() {
+        let dl = temp_dir("player-download");
+        let lib = temp_dir("player-biblioteca");
+        let job = test_job(dl.join("Show.S01E01.mkv"), vec![]);
+        let video = lib.join("Show.S01E01 WEBDL-1080p.mkv");
+        std::fs::write(&job.info.host_file, b"").unwrap();
+        std::fs::write(&video, b"").unwrap();
+        std::fs::write(lib.join("Show.S01E01 WEBDL-1080p.pt-BR.hi.srt"), b"").unwrap();
+        with_embedded(&job, vec![(0, "eng".into(), String::new())]);
+        let s = Streamer::subtitles_of(&job);
+        assert_eq!(s.len(), 1);
+        // depois do import: a do Bazarr entra no fim (as outras não mudam de posição)
+        job.set_library(video.clone());
+        let s = Streamer::subtitles_of(&job);
+        assert_eq!(s.iter().map(|x| x.lang.as_str()).collect::<Vec<_>>(), ["en", "pt-BR"]);
+        // tocando da própria biblioteca: nada repetido
+        let same = test_job(video.clone(), vec![]);
+        same.set_library(video);
+        assert_eq!(Streamer::subtitles_of(&same).len(), 1);
         let _ = std::fs::remove_dir_all(&dl);
         let _ = std::fs::remove_dir_all(&lib);
     }
